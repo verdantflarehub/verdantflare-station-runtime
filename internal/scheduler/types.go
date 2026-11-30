@@ -173,6 +173,8 @@ func DefaultConsumerSpec(kind string) (ConsumerProfileSpec, bool) {
 		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 8192, StartupFreeMinMiB: 6144, Priority: PrioritySharedSlice}, true
 	case "ace-step", "music.editor", "redraw", "duet_generate":
 		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 12288, StartupFreeMinMiB: 18432, Priority: PrioritySharedSlice}, true
+	case "yue2", "music-yue2", "music.transcribe_score", "music.cover_from_score", "score_cover":
+		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 15360, StartupFreeMinMiB: 18432, Priority: PrioritySharedSlice}, true
 	case "moss-image", "image.create":
 		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 18432, StartupFreeMinMiB: 16384, Priority: PrioritySharedSlice}, true
 	case "face-fusion", "image.faceswap":
