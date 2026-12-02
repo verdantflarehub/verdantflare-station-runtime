@@ -48,33 +48,42 @@ type S3PutOnlyConfig struct {
 	RetentionHours int
 }
 
+const DefaultMaxUploadedSpoolSamples = 500
+
 type collectorCheckpoint struct {
-	NodeUID         string `json:"node_uid"`
-	LastSeq         int64  `json:"last_seq"`
-	LastHash        string `json:"last_hash"`
-	LastUploadedSeq int64  `json:"last_uploaded_seq"`
-	UpdatedAt       string `json:"updated_at"`
+	NodeUID              string `json:"node_uid"`
+	LastSeq              int64  `json:"last_seq"`
+	LastHash             string `json:"last_hash"`
+	LastUploadedSeq      int64  `json:"last_uploaded_seq"`
+	CompactedThroughSeq  int64  `json:"compacted_through_seq,omitempty"`
+	CompactedThroughHash string `json:"compacted_through_hash,omitempty"`
+	UpdatedAt            string `json:"updated_at"`
 }
 
 type Collector struct {
-	NodeUID             string
-	NodeName            string
-	SpoolDir            string
-	StrictAudit         bool
-	ImageRef            string
-	ExpectedImageDigest string
-	NVML                NVMLProbe
-	Proc                ProcInspector
-	S3                  *S3PutOnlyConfig
-	HTTPClient          *http.Client
-	Now                 func() time.Time
+	NodeUID                 string
+	NodeName                string
+	SpoolDir                string
+	StrictAudit             bool
+	ImageRef                string
+	ExpectedImageDigest     string
+	MaxUploadedSpoolSamples int
+	NVML                    NVMLProbe
+	Proc                    ProcInspector
+	S3                      *S3PutOnlyConfig
+	HTTPClient              *http.Client
+	Now                     func() time.Time
 
-	mu              sync.Mutex
-	recovered       bool
-	lastUploadedSeq int64
-	lastErr         atomic.Value
-	seq             atomic.Int64
-	prevHash        string
+	mu                   sync.Mutex
+	recovered            bool
+	recoveredFlag        atomic.Bool
+	lastUploadedSeq      int64
+	compactedThroughSeq  int64
+	compactedThroughHash string
+	uploadedSinceCompact int
+	lastErr              atomic.Value
+	seq                  atomic.Int64
+	prevHash             string
 }
 
 func (c *Collector) now() time.Time {
@@ -141,17 +150,84 @@ func (c *Collector) saveCheckpointLocked(now time.Time) error {
 		return err
 	}
 	cp := collectorCheckpoint{
-		NodeUID:         c.NodeUID,
-		LastSeq:         c.seq.Load(),
-		LastHash:        c.prevHash,
-		LastUploadedSeq: c.lastUploadedSeq,
-		UpdatedAt:       now.Format(time.RFC3339Nano),
+		NodeUID:              c.NodeUID,
+		LastSeq:              c.seq.Load(),
+		LastHash:             c.prevHash,
+		LastUploadedSeq:      c.lastUploadedSeq,
+		CompactedThroughSeq:  c.compactedThroughSeq,
+		CompactedThroughHash: c.compactedThroughHash,
+		UpdatedAt:            now.Format(time.RFC3339Nano),
 	}
 	raw, err := json.Marshal(cp)
 	if err != nil {
 		return err
 	}
 	return writePrivateAtomic(c.checkpointPath(), raw)
+}
+
+func (c *Collector) maxUploadedSpoolSamples() int {
+	if c != nil && c.MaxUploadedSpoolSamples > 0 {
+		return c.MaxUploadedSpoolSamples
+	}
+	return DefaultMaxUploadedSpoolSamples
+}
+
+// compactSpoolLocked prunes already-uploaded samples from node_nvml_samples.jsonl while preserving
+// the cryptographic chain anchor in checkpoint.json so restarts stay O(un-uploaded) instead of O(history).
+func (c *Collector) compactSpoolLocked(now time.Time) error {
+	if strings.TrimSpace(c.SpoolDir) == "" || c.lastUploadedSeq <= 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(c.spoolFilePath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var anchorSeq int64 = c.compactedThroughSeq
+	var anchorHash string = c.compactedThroughHash
+	var remaining bytes.Buffer
+	pruned := 0
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var s CollectorSample
+		if err := json.Unmarshal(line, &s); err != nil {
+			return err
+		}
+		if s.CollectorSeq <= c.lastUploadedSeq {
+			anchorSeq = s.CollectorSeq
+			anchorHash = s.SampleHash
+			pruned++
+			continue
+		}
+		remaining.Write(line)
+		remaining.WriteByte('\n')
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if pruned == 0 || anchorSeq <= c.compactedThroughSeq || anchorHash == "" {
+		c.uploadedSinceCompact = 0
+		return nil
+	}
+	// Persist the compaction anchor BEFORE rewriting the spool so a crash between steps
+	// still validates cleanly against either the pre-compaction or post-compaction file.
+	c.compactedThroughSeq = anchorSeq
+	c.compactedThroughHash = anchorHash
+	if err := c.saveCheckpointLocked(now); err != nil {
+		return err
+	}
+	if err := writePrivateAtomic(c.spoolFilePath(), remaining.Bytes()); err != nil {
+		return err
+	}
+	c.uploadedSinceCompact = 0
+	return nil
 }
 
 // RecoverAndReplay restores monotonic (collector_seq, prev_hash) state from the durable spool
@@ -175,6 +251,7 @@ func (c *Collector) recoverAndReplayLocked(ctx context.Context) error {
 			c.prevHash = "GENESIS"
 		}
 		c.recovered = true
+		c.recoveredFlag.Store(true)
 		return nil
 	}
 	if err := ensurePrivateDir(c.SpoolDir); err != nil {
@@ -187,6 +264,10 @@ func (c *Collector) recoverAndReplayLocked(ctx context.Context) error {
 			return fmt.Errorf("corrupt collector checkpoint: %w", err)
 		}
 	}
+	if cp.CompactedThroughSeq > 0 && cp.CompactedThroughHash != "" {
+		c.compactedThroughSeq = cp.CompactedThroughSeq
+		c.compactedThroughHash = cp.CompactedThroughHash
+	}
 
 	var samples []CollectorSample
 	var rawLines [][]byte
@@ -195,6 +276,7 @@ func (c *Collector) recoverAndReplayLocked(ctx context.Context) error {
 		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 		expectedPrev := "GENESIS"
 		var expectedSeq int64 = 1
+		firstLine := true
 		for scanner.Scan() {
 			line := bytes.TrimSpace(scanner.Bytes())
 			if len(line) == 0 {
@@ -205,6 +287,11 @@ func (c *Collector) recoverAndReplayLocked(ctx context.Context) error {
 				_ = f.Close()
 				return fmt.Errorf("corrupt spool sample at seq %d: %w", expectedSeq, err)
 			}
+			if firstLine && cp.CompactedThroughSeq > 0 && cp.CompactedThroughHash != "" && s.CollectorSeq == cp.CompactedThroughSeq+1 {
+				expectedSeq = cp.CompactedThroughSeq + 1
+				expectedPrev = cp.CompactedThroughHash
+			}
+			firstLine = false
 			wantHash, err := computeCollectorSampleHash(s)
 			if err != nil || s.CollectorSeq != expectedSeq || s.PrevHash != expectedPrev || s.SampleHash != wantHash {
 				_ = f.Close()
@@ -263,7 +350,25 @@ func (c *Collector) recoverAndReplayLocked(ctx context.Context) error {
 	}
 
 	c.recovered = true
-	return c.saveCheckpointLocked(c.now())
+	c.recoveredFlag.Store(true)
+	now := c.now()
+	if err := c.saveCheckpointLocked(now); err != nil {
+		return err
+	}
+	if len(samples) >= c.maxUploadedSpoolSamples() {
+		if err := c.compactSpoolLocked(now); err != nil {
+			return err
+		}
+	} else {
+		uploadedInSpool := 0
+		for _, s := range samples {
+			if s.CollectorSeq <= c.lastUploadedSeq {
+				uploadedInSpool++
+			}
+		}
+		c.uploadedSinceCompact = uploadedInSpool
+	}
+	return nil
 }
 
 func (c *Collector) objectKeyFor(s CollectorSample, sampleTime time.Time) string {
@@ -412,6 +517,13 @@ func (c *Collector) CaptureOnce(ctx context.Context) (CollectorSample, error) {
 	} else {
 		c.lastUploadedSeq = nextSeq
 	}
+	c.uploadedSinceCompact++
+	if c.uploadedSinceCompact >= c.maxUploadedSpoolSamples() {
+		if err := c.compactSpoolLocked(now); err != nil {
+			c.lastErr.Store(err.Error())
+			return sample, err
+		}
+	}
 
 	c.lastErr.Store("")
 	return sample, nil
@@ -430,6 +542,11 @@ func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if last, _ := c.lastErr.Load().(string); last != "" {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(last))
+		return
+	}
+	if !c.recoveredFlag.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("recovering collector spool"))
 		return
 	}
 	if c.seq.Load() <= 0 {

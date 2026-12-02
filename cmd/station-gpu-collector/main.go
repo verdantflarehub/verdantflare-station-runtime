@@ -68,7 +68,7 @@ func run() int {
 		S3:                  s3Cfg,
 	}
 	if err := collector.ValidateConfig(); err != nil {
-		logger.Error("invalid_collector_config")
+		logger.Error("invalid_collector_config", "err", err.Error())
 		return 1
 	}
 
@@ -80,19 +80,12 @@ func run() int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := collector.RecoverAndReplay(ctx); err != nil {
-		logger.Error("collector_recover_replay_failed")
-		if strictAudit {
-			return 1
-		}
-	}
-
 	var probeSrv *http.Server
 	probeDone := make(chan error, 1)
 	if probeAddr := strings.TrimSpace(os.Getenv("COLLECTOR_PROBE_ADDR")); probeAddr != "" {
 		lis, err := net.Listen("tcp", probeAddr)
 		if err != nil {
-			logger.Error("collector_probe_listen_failed")
+			logger.Error("collector_probe_listen_failed", "err", err.Error())
 			return 1
 		}
 		defer lis.Close()
@@ -107,9 +100,16 @@ func run() int {
 		go func() { probeDone <- probeSrv.Serve(lis) }()
 	}
 
+	if err := collector.RecoverAndReplay(ctx); err != nil {
+		logger.Error("collector_recover_replay_failed", "err", err.Error())
+		if strictAudit {
+			return 1
+		}
+	}
+
 	logger.Info("station_gpu_collector_started", "node_uid", nodeUID)
 	if _, err := collector.CaptureOnce(ctx); err != nil {
-		logger.Error("collector_initial_sample_failed")
+		logger.Error("collector_initial_sample_failed", "err", err.Error())
 	}
 	ticker := time.NewTicker(time.Duration(intervalSec) * time.Second)
 	defer ticker.Stop()
@@ -122,12 +122,12 @@ func run() int {
 				finish()
 			}
 			return 0
-		case <-probeDone:
-			logger.Error("collector_probe_server_stopped")
+		case err := <-probeDone:
+			logger.Error("collector_probe_server_stopped", "err", err)
 			return 1
 		case <-ticker.C:
 			if _, err := collector.CaptureOnce(ctx); err != nil {
-				logger.Error("collector_sample_failed")
+				logger.Error("collector_sample_failed", "err", err.Error())
 			}
 		}
 	}

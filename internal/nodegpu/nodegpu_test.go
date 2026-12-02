@@ -650,6 +650,114 @@ func TestCollectorHashChainCrashRecoveryAndStrictAudit(t *testing.T) {
 	}
 }
 
+func TestCollectorSpoolCompactionPreservesHashChainAcrossRestart(t *testing.T) {
+	procRoot := t.TempDir()
+	spoolDir := t.TempDir()
+	writeFakeProc(t, procRoot, 7777, 1, "python3", "S", "0::/system.slice\n", "python3 worker.py", fakeProcOpts{})
+
+	var failS3 atomic.Bool
+	var uploadedSeqs []int64
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failS3.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var s CollectorSample
+		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		uploadedSeqs = append(uploadedSeqs, s.CollectorSeq)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+
+	digest := "sha256:" + strings.Repeat("b", 64)
+	newCol := func() *Collector {
+		return &Collector{
+			NodeUID:                 "node-compact-1",
+			NodeName:                "5090-dev",
+			SpoolDir:                spoolDir,
+			StrictAudit:             true,
+			ImageRef:                "registry.cn-qingdao.aliyuncs.com/wod/verdantflare-station:station-gpu-collector-v0.2.96@" + digest,
+			ExpectedImageDigest:     digest,
+			MaxUploadedSpoolSamples: 2,
+			NVML: stubNVML{
+				snap: NVMLSnapshot{
+					SampledAt: time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC),
+					Devices: []GPUDeviceObservation{
+						{GPUUUID: "GPU-1", GPUIndex: 0, ModelName: "RTX 5090", TotalVRAMMiB: 32607, MeasuredFreeVRAMMiB: 32605, MeasuredUsedVRAMMiB: 2, NVMLHealthy: true},
+					},
+				},
+			},
+			Proc:                    ProcInspector{ProcRoot: procRoot},
+			S3: &S3PutOnlyConfig{
+				EndpointURL:    s3Srv.URL,
+				Bucket:         "vf-t4-evidence",
+				Region:         "us-east-1",
+				KeyPrefix:      "runs/compact-test",
+				AccessKey:      "AKIAIOSFODNN7EXAMPLE",
+				SecretKey:      "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				RetentionHours: 168,
+			},
+			Now: func() time.Time { return time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC) },
+		}
+	}
+
+	col1 := newCol()
+	var chain []CollectorSample
+	for i := 0; i < 4; i++ {
+		s, err := col1.CaptureOnce(context.Background())
+		if err != nil {
+			t.Fatalf("CaptureOnce %d: %v", i+1, err)
+		}
+		chain = append(chain, s)
+	}
+	// After 4 uploaded samples with MaxUploadedSpoolSamples=2, spool must be compacted to empty!
+	spoolBytes, err := os.ReadFile(filepath.Join(spoolDir, "node_nvml_samples.jsonl"))
+	if err != nil {
+		t.Fatalf("read compacted spool: %v", err)
+	}
+	if len(strings.TrimSpace(string(spoolBytes))) != 0 {
+		t.Fatalf("expected empty compacted spool after 4 uploaded samples, got %d bytes", len(spoolBytes))
+	}
+
+	// Sample 5 fails S3 upload and remains in spool; restart must recover from checkpoint anchor and replay seq=5.
+	failS3.Store(true)
+	s5, err := col1.CaptureOnce(context.Background())
+	if err == nil {
+		t.Fatal("expected S3 failure on sample 5")
+	}
+	chain = append(chain, s5)
+
+	failS3.Store(false)
+	col2 := newCol()
+	if err := col2.RecoverAndReplay(context.Background()); err != nil {
+		t.Fatalf("RecoverAndReplay after compaction: %v", err)
+	}
+	s6, err := col2.CaptureOnce(context.Background())
+	if err != nil {
+		t.Fatalf("CaptureOnce 6: %v", err)
+	}
+	chain = append(chain, s6)
+
+	for i, s := range chain {
+		wantSeq := int64(i + 1)
+		if s.CollectorSeq != wantSeq {
+			t.Fatalf("chain[%d].CollectorSeq=%d want %d", i, s.CollectorSeq, wantSeq)
+		}
+		if i == 0 && s.PrevHash != "GENESIS" {
+			t.Fatalf("chain[0].PrevHash=%q want GENESIS", s.PrevHash)
+		}
+		if i > 0 && s.PrevHash != chain[i-1].SampleHash {
+			t.Fatalf("chain[%d].PrevHash=%q want %q", i, s.PrevHash, chain[i-1].SampleHash)
+		}
+	}
+	if len(uploadedSeqs) != 6 {
+		t.Fatalf("expected 6 uploaded samples, got %v", uploadedSeqs)
+	}
+}
+
 func TestAgentEpochTombstoneIntegrityAndTransitiveDescendantFence(t *testing.T) {
 	procRoot := t.TempDir()
 	tombDir := t.TempDir()
