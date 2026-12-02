@@ -163,6 +163,8 @@ func DefaultConsumerSpec(kind string) (ConsumerProfileSpec, bool) {
 		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 4096, StartupFreeMinMiB: 8192, Priority: PrioritySharedSlice}, true
 	case "sr", "super_resolution", "video.sr", "depth", "video.depth":
 		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 8192, StartupFreeMinMiB: 8192, Priority: PrioritySharedSlice}, true
+	case "world_reconstruct", "video.world_reconstruct":
+		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 10240, StartupFreeMinMiB: 10240, Priority: PrioritySharedSlice}, true
 	case "indextts2", "speech.synthesize":
 		return ConsumerProfileSpec{CardCount: 1, PeakBudgetMiB: 6144, StartupFreeMinMiB: 6144, Priority: PrioritySharedSlice}, true
 	case "music3", "music.generate":
