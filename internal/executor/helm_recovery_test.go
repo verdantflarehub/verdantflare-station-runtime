@@ -215,38 +215,7 @@ func TestBoundRecoverySnapshotAndFullResourceCheck(t *testing.T) {
 }
 func TestRecoverySuccessSurvivesEvidenceRemovalOnlyForOwnOperation(t *testing.T) {
 	f := newRecoveryFixture(t)
-	_, vals, _, err := (&HelmLifecycle{}).recoveryProof(context.Background(), f.cfg, f.current, f.target, "new-operation", "station", "org")
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest, err := renderChart(f.target, vals, "new-operation")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.current.Config = vals
-	f.current.Manifest = manifest
-	f.current.Version++
-	resources, err := f.kube.Build(strings.NewReader(manifest), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, info := range resources {
-		a, _ := meta.Accessor(info.Object)
-		previous, _ := meta.Accessor(f.kube.live[recoveryResourceKey(info)])
-		a.SetUID(previous.GetUID())
-		a.SetResourceVersion("11")
-		annotations := a.GetAnnotations()
-		annotations["meta.helm.sh/release-name"] = "app"
-		annotations["meta.helm.sh/release-namespace"] = "vf"
-		a.SetAnnotations(annotations)
-		labels := a.GetLabels()
-		if labels == nil {
-			labels = map[string]string{}
-		}
-		labels["app.kubernetes.io/managed-by"] = "Helm"
-		a.SetLabels(labels)
-		f.kube.live[recoveryResourceKey(info)] = info.Object
-	}
+	commitRecoveryFixture(t, f, "new-operation")
 	os.Remove(f.path)
 	if !recoveryAlreadyCompleted(f.cfg, f.current, f.target, "new-operation", "station", "org") {
 		t.Fatal("completed own operation could not resume")
@@ -328,4 +297,42 @@ func TestRecoveryRejectsTargetPolicyAndSelectorExpansion(t *testing.T) {
 	if same, err := recoveryTargetUnchanged(old, target, live, "NetworkPolicy", "1.0.1"); err != nil || same {
 		t.Fatal("target changes selector", same, err)
 	}
+}
+func commitRecoveryFixture(t *testing.T, f *recoveryFixture, operation string) {
+	t.Helper()
+	_, vals, _, err := (&HelmLifecycle{}).recoveryProof(context.Background(), f.cfg, f.current, f.target, operation, "station", "org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := renderChart(f.target, vals, operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.current.Config = vals
+	f.current.Manifest = manifest
+	f.current.Version++
+	resources, err := f.kube.Build(strings.NewReader(manifest), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, info := range resources {
+		a, _ := meta.Accessor(info.Object)
+		previous, _ := meta.Accessor(f.kube.live[recoveryResourceKey(info)])
+		a.SetUID(previous.GetUID())
+		a.SetResourceVersion("11")
+		annotations := a.GetAnnotations()
+		annotations["meta.helm.sh/release-name"] = "app"
+		annotations["meta.helm.sh/release-namespace"] = "vf"
+		a.SetAnnotations(annotations)
+		labels := a.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels["app.kubernetes.io/managed-by"] = "Helm"
+		a.SetLabels(labels)
+		f.kube.live[recoveryResourceKey(info)] = info.Object
+	}
+	main := f.kube.live["Deployment/vf/app-manager"].(*appsv1.Deployment)
+	one := int32(1)
+	main.Spec.Replicas = &one
 }

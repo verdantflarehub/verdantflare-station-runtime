@@ -55,11 +55,6 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		return nil, status.Error(codes.InvalidArgument, "Unexpected workload UID")
 	}
 	target, targetExists := s.Targets[in.AppId+"@"+in.AppVersion]
-	if guard != nil && s.Charts != nil && (!targetExists || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest) {
-		if ociTarget, ok := s.Charts.Resolve(ctx, s.Targets, in.AppId, in.AppVersion, guard.ReleaseDigest, guard.TemplateDigest); ok {
-			target, targetExists = ociTarget, true
-		}
-	}
 	hash := operationHash(in, len(target.InstallationBindings) > 0 || (in.PreinstalledRelease != nil && in.InstallationId != ""))
 	if guard != nil {
 		hash = appCenterOperationHash(&pb.AppCenterRequest{Command: in, Guard: guard})
@@ -89,6 +84,21 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, status.Error(codes.Unavailable, "Runtime state unavailable")
+	}
+	// Exact terminal replay above does not depend on live discovery or a remaining baseline.
+	bases := s.Targets
+	if guard != nil {
+		var resolveErr error
+		bases, resolveErr = s.protectedBases(ctx, in, guard)
+		if resolveErr != nil {
+			return nil, status.Error(codes.FailedPrecondition, "Recovery base unavailable")
+		}
+	}
+	target, targetExists = bases[in.AppId+"@"+in.AppVersion]
+	if guard != nil && s.Charts != nil && (!targetExists || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest) {
+		if ociTarget, ok := s.Charts.Resolve(ctx, bases, in.AppId, in.AppVersion, guard.ReleaseDigest, guard.TemplateDigest); ok {
+			target, targetExists = ociTarget, true
+		}
 	}
 	// Do not accept a new execution while a conversion is active: an accepted
 	// ordinary execution would otherwise block the converter's own recovery.

@@ -52,9 +52,17 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	default:
 		return nil, status.Error(codes.FailedPrecondition, "Action has no protected execution support")
 	}
-	t, exists := s.Targets[in.AppId+"@"+in.AppVersion]
+	bases := s.Targets
+	if _, exists := findBaseTarget(s.Targets, in.AppId, in.AppVersion); !exists {
+		var err error
+		bases, err = s.protectedBases(ctx, &pb.AppRequest{AppId: in.AppId, AppVersion: in.AppVersion, InstallationId: in.InstallationId, StationId: in.StationId, OrganizationId: in.OrganizationId, Action: in.Action}, &pb.AppCenterGuard{SchemaVersion: in.SchemaVersion, TemplateDigest: in.TemplateDigest, RecoveryBaselineId: in.RecoveryBaselineId, RecoveryBaselineDigest: in.RecoveryBaselineDigest})
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, "Protected installation base unavailable")
+		}
+	}
+	t, exists := bases[in.AppId+"@"+in.AppVersion]
 	if s.Charts != nil && (!exists || in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:])) {
-		if ociTarget, ok := s.Charts.Resolve(ctx, s.Targets, in.AppId, in.AppVersion, "", in.TemplateDigest); ok {
+		if ociTarget, ok := s.Charts.Resolve(ctx, bases, in.AppId, in.AppVersion, "", in.TemplateDigest); ok {
 			t, exists = ociTarget, true
 		}
 	}
