@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/rest"
@@ -335,4 +336,49 @@ func commitRecoveryFixture(t *testing.T, f *recoveryFixture, operation string) {
 	main := f.kube.live["Deployment/vf/app-manager"].(*appsv1.Deployment)
 	one := int32(1)
 	main.Spec.Replicas = &one
+}
+
+func TestBoundRepairPreservesOldNetworkSettingButRejectsNewUnsupportedResources(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprint(explicit), func(t *testing.T) {
+			f := newRecoveryFixture(t)
+			pkg := buildTestChartTGZ(t, "app", "0.1.1", "1.0.1", "v1.0.1", map[string]string{"extra-policy.yaml": `{{- if dig "ciliumHostTurn" true (.Values.networkPolicy | default dict) }}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: new-egress
+{{- end }}
+`})
+			f.target.OCIChart.Package = pkg
+			f.target.OCIChart.PackageDigest = recoverybaseline.BytesHash(pkg)
+			f.target.Hash = hashBytes(pkg)
+			f.baseline.TargetPackageDigest = f.target.OCIChart.PackageDigest
+			if explicit {
+				f.current.Config["networkPolicy"] = map[string]interface{}{"ciliumHostTurn": false, "enabled": true}
+			}
+			f.baseline.ConfigDigest = recoverybaseline.Hash(f.current.Config)
+			f.write(t)
+			_, _, _, err := (&HelmLifecycle{}).recoveryProof(context.Background(), f.cfg, f.current, f.target, "new-operation", "station", "org")
+			if explicit && err != nil {
+				t.Fatal("original site policy not preserved", err)
+			}
+			if !explicit && err == nil {
+				t.Fatal("unsupported new policy was silently allowed")
+			}
+		})
+	}
+}
+func TestBoundSiteValuesExcludeReleaseIdentityAndImages(t *testing.T) {
+	current := &release.Release{Config: map[string]interface{}{"appVersion": "old", "namespace": "foreign", "image": map[string]interface{}{"tag": "old"}, "station": map[string]interface{}{"templateHash": "old"}, "storage": map[string]interface{}{"create": true, "size": "20Gi"}, "runtime": map[string]interface{}{"gpuGrantPolicy": "require"}}}
+	values := map[string]interface{}{"appVersion": "new", "namespace": "vf", "station": map[string]interface{}{"templateHash": "fixed"}}
+	if err := preserveBoundRecoverySiteValues(current, values); err != nil {
+		t.Fatal(err)
+	}
+	if values["appVersion"] != "new" || values["namespace"] != "vf" || values["station"].(map[string]interface{})["templateHash"] != "fixed" || values["image"] != nil {
+		t.Fatal("old release replaced fixed identity or image")
+	}
+	values["storage"].(map[string]interface{})["size"] = "changed"
+	if current.Config["storage"].(map[string]interface{})["size"] != "20Gi" {
+		t.Fatal("site values were not privately copied")
+	}
 }

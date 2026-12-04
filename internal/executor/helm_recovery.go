@@ -266,11 +266,11 @@ func (h *HelmLifecycle) recoveryProof(ctx context.Context, cfg *action.Configura
 	bound["recoveryBaselineId"] = b.ID
 	bound["recoveryBaselineDigest"] = b.Digest
 	bound["recoveryOperation"] = operation
-	next, err := loader.LoadArchive(bytes.NewReader(t.OCIChart.Package))
-	if err != nil {
-		return fail(err)
-	}
-	if err := preserveUpgradeSiteValuesWithRender(current, next, vals, func(v map[string]interface{}) (string, error) { return renderChart(t, v, operation) }); err != nil {
+	// The baseline binds every old value and every current resource. Preserve
+	// those site settings, then require the selected target to leave all
+	// non-version fields unchanged. Unlike an ordinary upgrade, this does not
+	// choose new defaults or silently drop a custom PVC/network configuration.
+	if err := preserveBoundRecoverySiteValues(current, vals); err != nil {
 		return fail(err)
 	}
 	manifest, err := renderChart(t, vals, operation)
@@ -329,6 +329,9 @@ func (h *HelmLifecycle) recoveryProof(ctx context.Context, cfg *action.Configura
 			if value := annotations[key]; value != "" && value != expected {
 				return fail(errors.New("recovery resource belongs to another installation"))
 			}
+		}
+		if info.Mapping.GroupVersionKind.Kind == "Deployment" && info.Name != b.WorkloadName {
+			return fail(errors.New("bounded repair supports one controller Deployment"))
 		}
 		if info.Mapping.GroupVersionKind.Kind == "Deployment" && info.Name == b.WorkloadName {
 			if string(accessor.GetUID()) != b.WorkloadUID || annotations[ownerKey] != station || annotations[orgKey] != org || annotations[installationKey] != t.InstallationID || annotations[appKey] != t.AppID || annotations[hashKey] != b.TemplateHash {
@@ -477,4 +480,26 @@ func recoveryResourcePaths(versions map[string]string) map[string]string {
 		}
 	}
 	return paths
+}
+
+func preserveBoundRecoverySiteValues(current *release.Release, values map[string]interface{}) error {
+	if current == nil {
+		return errors.New("bound release values absent")
+	}
+	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "runtime", "storage", "persistence", "pvcs", "networkPolicy", "network", "egressProxy", "gpu", "multiAccount", "nodeSelector", "secrets", "turn", "gpuScheduler", "referenceBaseUrl", "cacheRetentionHours", "modelCreditsJson"} {
+		value, exists := current.Config[key]
+		if !exists {
+			continue
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		var copied interface{}
+		if err := json.Unmarshal(raw, &copied); err != nil {
+			return err
+		}
+		values[key] = copied
+	}
+	return nil
 }
