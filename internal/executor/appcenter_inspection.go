@@ -23,6 +23,13 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		!validName(in.AppId) || !versionPattern.MatchString(in.AppVersion) || len(in.AppVersion) > 64 || !appCenterDigest.MatchString(in.TemplateDigest) {
 		return nil, invalid
 	}
+	if in.SchemaVersion == 3 {
+		if !validName(in.RecoveryBaselineId) || !appCenterDigest.MatchString(in.RecoveryBaselineDigest) {
+			return nil, invalid
+		}
+	} else if in.RecoveryBaselineId != "" || in.RecoveryBaselineDigest != "" {
+		return nil, invalid
+	}
 	for _, value := range []string{in.UserId, in.OrganizationId, in.StationId} {
 		id, err := uuid.Parse(value)
 		if err != nil || id == uuid.Nil || id.String() != value {
@@ -53,7 +60,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	}
 	if !exists || t.Deployment == nil || t.AppID != in.AppId || t.Version != in.AppVersion ||
 		in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:]) || !validInstallationBindings(t) ||
-		t.DiskBytes > 0 || len(t.Models) > 0 || (in.SchemaVersion == 2 && t.OCIChart == nil) {
+		t.DiskBytes > 0 || len(t.Models) > 0 || (in.SchemaVersion >= 2 && t.OCIChart == nil) {
 		return nil, status.Error(codes.FailedPrecondition, "Protected execution template or preparation support unavailable")
 	}
 	if in.Action == "start" || in.Action == "stop" || in.Action == "restart" || in.Action == "delete" || in.Action == "upgrade" {
@@ -64,6 +71,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		}
 	}
 	t.AppCenter, t.InstallationID = true, in.InstallationId
+	t.RecoveryBaselineID, t.RecoveryBaselineDigest = in.RecoveryBaselineId, in.RecoveryBaselineDigest
 	inspector, ok := s.Driver.(AppCenterInspector)
 	if !ok {
 		return nil, status.Error(codes.Unimplemented, "Protected inspection driver unavailable")

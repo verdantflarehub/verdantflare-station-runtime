@@ -134,6 +134,18 @@ func (k *Kubernetes) CheckAppCenter(ctx context.Context, t Target, action, opera
 		((action == "upgrade" || action == "start" || action == "stop" || action == "restart" || action == "delete") && t.ExpectedUID == "") {
 		return conflict
 	}
+	if t.RecoveryBaselineID != "" {
+		recovery, ok := k.Charts.(interface {
+			CheckRecovery(context.Context, Target, string, string, string) error
+		})
+		if !ok || action != "upgrade" {
+			return conflict
+		}
+		if err := recovery.CheckRecovery(ctx, t, operation, station, org); err != nil {
+			return status.Error(codes.FailedPrecondition, err.Error())
+		}
+		return nil
+	}
 	live, err := k.Client.AppsV1().Deployments(t.Deployment.Namespace).Get(ctx, t.Deployment.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		if action != "install" && !(action == "delete" && !first) {

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -335,5 +336,77 @@ func TestUpgradeDropsSiteOverrideThatBecameTargetDefault(t *testing.T) {
 	current.Config["gpuTask"].(map[string]interface{})["idleSeconds"] = "1200"
 	if err := preserveUpgradeSiteValues(current, next, map[string]interface{}{}); err == nil {
 		t.Fatal("conflicting customization was accepted")
+	}
+}
+
+func TestUpgradeOverrideRenderProof(t *testing.T) {
+	pkg := buildTestChartTGZ(t, "app", "0.1.0", "1.0.0", "v1.0.0", map[string]string{
+		"configmap.yaml": `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-metadata
+data:
+  endpoint: {{ get (.Values.services | default dict) "endpoint" | default "unchanged" | quote }}
+`,
+	})
+	target := Target{AppID: "app", Version: "1.0.0", InstallationID: "installation", OCIChart: &OCIChartMeta{ChartVersion: "0.1.0", Package: pkg, PackageDigest: "sha256:" + strings.Repeat("a", 64)}, Deployment: &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app-manager", Namespace: "vf"}, Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app-manager", Image: "registry.verdantflarehub.com/verdantflare/app-manager:v1.0.0"}}}}}}}
+	current := &release.Release{Chart: &chart.Chart{Values: map[string]interface{}{"services": map[string]interface{}{"old": "default"}}}, Config: map[string]interface{}{"services": map[string]interface{}{"endpoint": "unchanged"}}}
+	next := &chart.Chart{Values: map[string]interface{}{"services": map[string]interface{}{"new": "default"}}}
+	for _, changed := range []bool{false, true} {
+		if changed {
+			current.Config["services"].(map[string]interface{})["endpoint"] = "customized"
+		}
+		vals := chartValues(target, "station", "org")
+		err := preserveUpgradeSiteValuesWithRender(current, next, vals, func(v map[string]interface{}) (string, error) { return renderChart(target, v, "operation") })
+		if changed && err == nil || !changed && err != nil {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if _, exists := vals["services"]; exists {
+			t.Fatal("conflicting override was retained without proof")
+		}
+	}
+	// A failed security render is not equivalence, even when both sides fail.
+	if err := preserveUpgradeSiteValuesWithRender(current, next, chartValues(target, "station", "org"), func(map[string]interface{}) (string, error) { return "", fmt.Errorf("unsafe resource") }); err == nil {
+		t.Fatal("failed render accepted")
+	}
+}
+
+func TestNetworkPolicyEmptyRulesAndExtraPermissions(t *testing.T) {
+	base := map[string]interface{}{"podSelector": map[string]interface{}{"matchLabels": map[string]interface{}{"app": "worker"}}, "policyTypes": []interface{}{"Ingress", "Egress"}, "ingress": []interface{}{map[string]interface{}{"from": []interface{}{map[string]interface{}{"podSelector": map[string]interface{}{"matchLabels": map[string]interface{}{"app": "manager"}}}}}}, "egress": []interface{}{}}
+	clone := func() map[string]interface{} {
+		b, _ := json.Marshal(base)
+		var out map[string]interface{}
+		_ = json.Unmarshal(b, &out)
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		edit  func(map[string]interface{})
+		valid bool
+	}{
+		{"API omitted empty egress", func(m map[string]interface{}) { delete(m, "egress") }, true},
+		{"API null egress", func(m map[string]interface{}) { m["egress"] = nil }, true},
+		{"egress opened", func(m map[string]interface{}) { m["egress"] = []interface{}{map[string]interface{}{}} }, false},
+		{"direction removed", func(m map[string]interface{}) { m["policyTypes"] = []interface{}{"Ingress"} }, false},
+		{"selector changed", func(m map[string]interface{}) { m["podSelector"] = map[string]interface{}{} }, false},
+		{"extra ingress", func(m map[string]interface{}) {
+			m["ingress"] = append(m["ingress"].([]interface{}), map[string]interface{}{})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := clone()
+			tc.edit(live)
+			if networkPolicySpecsEqual(base, live) != tc.valid {
+				t.Fatal("incorrect policy comparison")
+			}
+		})
+	}
+	// Implicit default policy types cannot authorize empty-list normalization.
+	a, b := clone(), clone()
+	delete(a, "policyTypes")
+	delete(b, "policyTypes")
+	delete(b, "egress")
+	if networkPolicySpecsEqual(a, b) {
+		t.Fatal("implicit direction was normalized")
 	}
 }

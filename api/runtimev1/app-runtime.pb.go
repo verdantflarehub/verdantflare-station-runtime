@@ -21,6 +21,9 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// schema_version 1 retains ordinary lifecycle behavior. Version 2 is reserved
+// for upgrade-based same-version OCI recovery with a live-image version floor;
+// old executors reject version 2 before observation or execution.
 type AppCenterInspection struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	SchemaVersion  uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
@@ -32,8 +35,12 @@ type AppCenterInspection struct {
 	Action         string                 `protobuf:"bytes,7,opt,name=action,proto3" json:"action,omitempty"`
 	InstallationId string                 `protobuf:"bytes,8,opt,name=installation_id,json=installationId,proto3" json:"installation_id,omitempty"`
 	TemplateDigest string                 `protobuf:"bytes,9,opt,name=template_digest,json=templateDigest,proto3" json:"template_digest,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Protocol 3 only: server-controlled, expiring recovery snapshot identity.
+	// Clients cannot choose or replace the snapshot; Core persists this binding.
+	RecoveryBaselineId     string `protobuf:"bytes,10,opt,name=recovery_baseline_id,json=recoveryBaselineId,proto3" json:"recovery_baseline_id,omitempty"`
+	RecoveryBaselineDigest string `protobuf:"bytes,11,opt,name=recovery_baseline_digest,json=recoveryBaselineDigest,proto3" json:"recovery_baseline_digest,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *AppCenterInspection) Reset() {
@@ -125,6 +132,20 @@ func (x *AppCenterInspection) GetInstallationId() string {
 func (x *AppCenterInspection) GetTemplateDigest() string {
 	if x != nil {
 		return x.TemplateDigest
+	}
+	return ""
+}
+
+func (x *AppCenterInspection) GetRecoveryBaselineId() string {
+	if x != nil {
+		return x.RecoveryBaselineId
+	}
+	return ""
+}
+
+func (x *AppCenterInspection) GetRecoveryBaselineDigest() string {
+	if x != nil {
+		return x.RecoveryBaselineDigest
 	}
 	return ""
 }
@@ -265,15 +286,19 @@ func (x *AppCenterRequest) GetGuard() *AppCenterGuard {
 	return nil
 }
 
+// Version 2 binds the recovery fence into the persisted operation/hash and
+// must also be rejected by executors predating that fence after rollback.
 type AppCenterGuard struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	SchemaVersion  uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
-	ReleaseDigest  string                 `protobuf:"bytes,2,opt,name=release_digest,json=releaseDigest,proto3" json:"release_digest,omitempty"`
-	TemplateDigest string                 `protobuf:"bytes,3,opt,name=template_digest,json=templateDigest,proto3" json:"template_digest,omitempty"`
-	PolicyRevision string                 `protobuf:"bytes,4,opt,name=policy_revision,json=policyRevision,proto3" json:"policy_revision,omitempty"`
-	WorkloadUid    string                 `protobuf:"bytes,5,opt,name=workload_uid,json=workloadUid,proto3" json:"workload_uid,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state                  protoimpl.MessageState `protogen:"open.v1"`
+	SchemaVersion          uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
+	ReleaseDigest          string                 `protobuf:"bytes,2,opt,name=release_digest,json=releaseDigest,proto3" json:"release_digest,omitempty"`
+	TemplateDigest         string                 `protobuf:"bytes,3,opt,name=template_digest,json=templateDigest,proto3" json:"template_digest,omitempty"`
+	PolicyRevision         string                 `protobuf:"bytes,4,opt,name=policy_revision,json=policyRevision,proto3" json:"policy_revision,omitempty"`
+	WorkloadUid            string                 `protobuf:"bytes,5,opt,name=workload_uid,json=workloadUid,proto3" json:"workload_uid,omitempty"`
+	RecoveryBaselineId     string                 `protobuf:"bytes,6,opt,name=recovery_baseline_id,json=recoveryBaselineId,proto3" json:"recovery_baseline_id,omitempty"`
+	RecoveryBaselineDigest string                 `protobuf:"bytes,7,opt,name=recovery_baseline_digest,json=recoveryBaselineDigest,proto3" json:"recovery_baseline_digest,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *AppCenterGuard) Reset() {
@@ -337,6 +362,20 @@ func (x *AppCenterGuard) GetPolicyRevision() string {
 func (x *AppCenterGuard) GetWorkloadUid() string {
 	if x != nil {
 		return x.WorkloadUid
+	}
+	return ""
+}
+
+func (x *AppCenterGuard) GetRecoveryBaselineId() string {
+	if x != nil {
+		return x.RecoveryBaselineId
+	}
+	return ""
+}
+
+func (x *AppCenterGuard) GetRecoveryBaselineDigest() string {
+	if x != nil {
+		return x.RecoveryBaselineDigest
 	}
 	return ""
 }
@@ -633,7 +672,7 @@ var File_app_runtime_proto protoreflect.FileDescriptor
 
 const file_app_runtime_proto_rawDesc = "" +
 	"\n" +
-	"\x11app-runtime.proto\x12\x12station.runtime.v1\"\xbf\x02\n" +
+	"\x11app-runtime.proto\x12\x12station.runtime.v1\"\xab\x03\n" +
 	"\x13AppCenterInspection\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12\x17\n" +
 	"\auser_id\x18\x02 \x01(\tR\x06userId\x12'\n" +
@@ -645,7 +684,10 @@ const file_app_runtime_proto_rawDesc = "" +
 	"appVersion\x12\x16\n" +
 	"\x06action\x18\a \x01(\tR\x06action\x12'\n" +
 	"\x0finstallation_id\x18\b \x01(\tR\x0einstallationId\x12'\n" +
-	"\x0ftemplate_digest\x18\t \x01(\tR\x0etemplateDigest\"\xe2\x01\n" +
+	"\x0ftemplate_digest\x18\t \x01(\tR\x0etemplateDigest\x120\n" +
+	"\x14recovery_baseline_id\x18\n" +
+	" \x01(\tR\x12recoveryBaselineId\x128\n" +
+	"\x18recovery_baseline_digest\x18\v \x01(\tR\x16recoveryBaselineDigest\"\xe2\x01\n" +
 	"\x14AppCenterObservation\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12'\n" +
 	"\x0ftemplate_digest\x18\x02 \x01(\tR\x0etemplateDigest\x12\x1c\n" +
@@ -655,13 +697,15 @@ const file_app_runtime_proto_rawDesc = "" +
 	"\x05state\x18\x06 \x01(\tR\x05state\"\x86\x01\n" +
 	"\x10AppCenterRequest\x128\n" +
 	"\acommand\x18\x01 \x01(\v2\x1e.station.runtime.v1.AppRequestR\acommand\x128\n" +
-	"\x05guard\x18\x02 \x01(\v2\".station.runtime.v1.AppCenterGuardR\x05guard\"\xd3\x01\n" +
+	"\x05guard\x18\x02 \x01(\v2\".station.runtime.v1.AppCenterGuardR\x05guard\"\xbf\x02\n" +
 	"\x0eAppCenterGuard\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12%\n" +
 	"\x0erelease_digest\x18\x02 \x01(\tR\rreleaseDigest\x12'\n" +
 	"\x0ftemplate_digest\x18\x03 \x01(\tR\x0etemplateDigest\x12'\n" +
 	"\x0fpolicy_revision\x18\x04 \x01(\tR\x0epolicyRevision\x12!\n" +
-	"\fworkload_uid\x18\x05 \x01(\tR\vworkloadUid\"\xb8\x03\n" +
+	"\fworkload_uid\x18\x05 \x01(\tR\vworkloadUid\x120\n" +
+	"\x14recovery_baseline_id\x18\x06 \x01(\tR\x12recoveryBaselineId\x128\n" +
+	"\x18recovery_baseline_digest\x18\a \x01(\tR\x16recoveryBaselineDigest\"\xb8\x03\n" +
 	"\n" +
 	"AppRequest\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x1d\n" +

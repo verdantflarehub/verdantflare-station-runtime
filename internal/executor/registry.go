@@ -19,23 +19,25 @@ import (
 )
 
 type Target struct {
-	RetainedFalService   *corev1.Service
-	InstallationBindings []InstallationBinding
-	InstallationID       string
-	ManifestRef          string
-	Preinstalled         bool
-	AppCenter            bool
-	ExpectedUID          string
-	ActivityURL          string
-	ActivityTokenEnv     string
-	AppID, Version       string
-	Deployment           *appsv1.Deployment
-	Services             []*corev1.Service
-	Models               []string
-	GPU                  int
-	DiskBytes            int64
-	Hash                 [32]byte
-	OCIChart             *OCIChartMeta
+	RecoveryBaselineID     string
+	RecoveryBaselineDigest string
+	RetainedFalService     *corev1.Service
+	InstallationBindings   []InstallationBinding
+	InstallationID         string
+	ManifestRef            string
+	Preinstalled           bool
+	AppCenter              bool
+	ExpectedUID            string
+	ActivityURL            string
+	ActivityTokenEnv       string
+	AppID, Version         string
+	Deployment             *appsv1.Deployment
+	Services               []*corev1.Service
+	Models                 []string
+	GPU                    int
+	DiskBytes              int64
+	Hash                   [32]byte
+	OCIChart               *OCIChartMeta
 }
 type registryEntry struct {
 	RetainedFalService   *corev1.Service       `json:"retained_fal_service,omitempty"`

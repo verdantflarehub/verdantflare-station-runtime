@@ -3,8 +3,8 @@ name: Station Runtime
 env:
   REGISTRY_ENDPOINT: ${{ secrets.REGISTRY_ENDPOINT_ALIYUN }}
   IMAGE_NAME: wod/verdantflare-station
-  IMAGE_VERSION: station-runtime-v0.2.100
-  COLLECTOR_IMAGE_VERSION: station-gpu-collector-v0.2.100
+  IMAGE_VERSION: station-runtime-v0.2.101
+  COLLECTOR_IMAGE_VERSION: station-gpu-collector-v0.2.101
 
 on:
   push:
@@ -18,6 +18,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  recovery-test-binary:
+    name: Compile remote lifecycle regression artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compile executor tests for 5090
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -trimpath -ldflags="-s -w" -o out/runtime-executor.test ./internal/executor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-executor-linux-amd64
+          path: out/runtime-executor.test
+          retention-days: 7
+          if-no-files-found: error
   image:
     name: Build image and publish release
     runs-on: ubuntu-24.04

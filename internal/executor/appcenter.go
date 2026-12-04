@@ -41,6 +41,13 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 		c.ExpectedWorkloadUid != "" || c.PreinstalledRelease != nil {
 		return invalid
 	}
+	if g.SchemaVersion == 3 {
+		if !validName(g.RecoveryBaselineId) || !appCenterDigest.MatchString(g.RecoveryBaselineDigest) {
+			return invalid
+		}
+	} else if g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
+		return invalid
+	}
 	switch c.Action {
 	case "install":
 		if g.WorkloadUid != "" {
@@ -60,7 +67,7 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 // Version 2 fences same-version recovery against rollback to an executor that
 // predates the live-image version floor. Other commands retain protocol 1.
 func appCenterProtocolSupported(version uint32, action string) bool {
-	return version == 1 || version == 2 && action == "upgrade"
+	return version == 1 || (version == 2 || version == 3) && action == "upgrade"
 }
 
 func appCenterOperationHash(in *pb.AppCenterRequest) [32]byte {
@@ -71,7 +78,7 @@ func appCenterOperationHash(in *pb.AppCenterRequest) [32]byte {
 }
 
 func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) (Target, error) {
-	if guard.SchemaVersion == 2 && t.OCIChart == nil {
+	if guard.SchemaVersion >= 2 && t.OCIChart == nil {
 		return Target{}, status.Error(codes.FailedPrecondition, "Recovery requires a verified OCI release")
 	}
 	if guard.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:]) {
@@ -79,5 +86,6 @@ func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) 
 	}
 	// Ownership is mandatory even for templates without injected environment.
 	t.AppCenter, t.InstallationID, t.ExpectedUID = true, in.InstallationId, guard.WorkloadUid
+	t.RecoveryBaselineID, t.RecoveryBaselineDigest = guard.RecoveryBaselineId, guard.RecoveryBaselineDigest
 	return t, nil
 }

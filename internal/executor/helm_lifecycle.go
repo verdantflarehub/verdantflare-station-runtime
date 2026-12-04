@@ -73,9 +73,18 @@ func chartValues(t Target, station, org string) map[string]interface{} {
 // has the same default in the target Chart. Version and identity values always
 // come from the verified target rather than an earlier release.
 func preserveUpgradeSiteValues(current *release.Release, next *chart.Chart, values map[string]interface{}) error {
+	return preserveUpgradeSiteValuesWithRender(current, next, values, nil)
+}
+
+// Drop conflicting overrides only when the exact verified package renders the
+// same complete manifest with all such overrides and with none of them. Check
+// the group together: individually redundant overrides can interact in Helm.
+func preserveUpgradeSiteValuesWithRender(current *release.Release, next *chart.Chart, values map[string]interface{}, render func(map[string]interface{}) (string, error)) error {
 	if current == nil || current.Config == nil {
 		return nil
 	}
+	conflicts := map[string]interface{}{}
+	firstConflict := ""
 	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "storage", "persistence", "pvcs"} {
 		override, exists := current.Config[key]
 		if !exists {
@@ -93,7 +102,14 @@ func preserveUpgradeSiteValues(current *release.Release, next *chart.Chart, valu
 			continue
 		}
 		if !oldExists || !newExists || !reflect.DeepEqual(oldDefault, newDefault) {
-			return fmt.Errorf("Chart default for %s changed; review environment values before upgrade", key)
+			if render == nil {
+				return fmt.Errorf("Chart default for %s changed; review environment values before upgrade", key)
+			}
+			conflicts[key] = override
+			if firstConflict == "" {
+				firstConflict = key
+			}
+			continue
 		}
 		encoded, err := json.Marshal(override)
 		if err != nil {
@@ -104,6 +120,30 @@ func preserveUpgradeSiteValues(current *release.Release, next *chart.Chart, valu
 			return fmt.Errorf("copy %s environment values: %w", key, err)
 		}
 		values[key] = copied
+	}
+	if len(conflicts) > 0 {
+		encoded, err := json.Marshal(values)
+		if err != nil {
+			return err
+		}
+		var withOverrides map[string]interface{}
+		if err := json.Unmarshal(encoded, &withOverrides); err != nil {
+			return err
+		}
+		for key, value := range conflicts {
+			withOverrides[key] = value
+		}
+		base, err := render(values)
+		if err != nil {
+			return fmt.Errorf("verify target environment defaults: %w", err)
+		}
+		overridden, err := render(withOverrides)
+		if err != nil {
+			return fmt.Errorf("verify existing environment overrides: %w", err)
+		}
+		if base != overridden {
+			return fmt.Errorf("Chart default for %s changed; review environment values before upgrade", firstConflict)
+		}
 	}
 	return nil
 }
@@ -233,6 +273,12 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	if err != nil {
 		return false, err
 	}
+	if t.RecoveryBaselineID != "" {
+		if actionName != "upgrade" {
+			return false, errors.New("recovery supports only OCI upgrade")
+		}
+		return h.ensureRecovery(ctx, cfg, current, t, operation, station, org)
+	}
 	if current.Info != nil && current.Info.Status.IsPending() {
 		if releaseBoundToInstallation(current, t, station, org) && releasePackageDigest(current) == t.OCIChart.PackageDigest && current.Manifest != "" &&
 			current.Namespace == t.Deployment.Namespace && freshHelmTransition(current.Info.LastDeployed.Time) {
@@ -247,7 +293,7 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		return false, errors.New("Helm release installation identity differs")
 	}
 	if actionName == "upgrade" {
-		if err := preserveUpgradeSiteValues(current, chart, vals); err != nil {
+		if err := preserveUpgradeSiteValuesWithRender(current, chart, vals, func(v map[string]interface{}) (string, error) { return renderChart(t, v, operation) }); err != nil {
 			return false, err
 		}
 	}
@@ -472,7 +518,9 @@ func releaseResourceMatches(expected, live runtime.Object, rel *release.Release,
 		}
 	}
 	switch kind {
-	case "Deployment", "Service", "NetworkPolicy":
+	case "NetworkPolicy":
+		return networkPolicySpecsEqual(want["spec"], have["spec"]), nil
+	case "Deployment", "Service":
 		return specifiedFieldsEqual(want["spec"], have["spec"]), nil
 	case "ConfigMap":
 		for _, field := range []string{"data", "binaryData", "immutable"} {
@@ -486,6 +534,44 @@ func releaseResourceMatches(expected, live runtime.Object, rel *release.Release,
 	default:
 		return false, errors.New("Helm resource kind is unsupported during drift check")
 	}
+}
+
+// API serialization omits empty policy rule lists. They are equivalent only
+// for an explicitly declared direction; compare every other field and every
+// nonempty rule exactly, rather than accepting extra network permissions.
+func networkPolicySpecsEqual(want, have interface{}) bool {
+	normalize := func(value interface{}) map[string]interface{} {
+		spec, ok := value.(map[string]interface{})
+		if !ok {
+			return nil
+		}
+		copy := make(map[string]interface{}, len(spec))
+		for k, v := range spec {
+			copy[k] = v
+		}
+		types, _ := spec["policyTypes"].([]interface{})
+		for _, direction := range types {
+			key := ""
+			if direction == "Ingress" {
+				key = "ingress"
+			}
+			if direction == "Egress" {
+				key = "egress"
+			}
+			if key == "" {
+				continue
+			}
+			if rules, ok := spec[key].([]interface{}); ok && len(rules) == 0 {
+				delete(copy, key)
+			}
+			if spec[key] == nil {
+				delete(copy, key)
+			}
+		}
+		return copy
+	}
+	w, h := normalize(want), normalize(have)
+	return w != nil && h != nil && reflect.DeepEqual(w, h)
 }
 
 func specifiedFieldsEqual(want, have interface{}) bool {
@@ -640,9 +726,10 @@ var _ ChartLifecycle = (*HelmLifecycle)(nil)
 var _ postrender.PostRenderer = (*stationPostRenderer)(nil)
 
 type stationPostRenderer struct {
-	target    Target
-	station   map[string]interface{}
-	operation string
+	target           Target
+	station          map[string]interface{}
+	operation        string
+	resourceVersions map[string]string
 }
 
 func (p *stationPostRenderer) Run(in *bytes.Buffer) (*bytes.Buffer, error) {
@@ -679,6 +766,14 @@ func (p *stationPostRenderer) Run(in *bytes.Buffer) (*bytes.Buffer, error) {
 		}
 		if p.operation != "" {
 			annotations[appCenterOperationKey] = p.operation
+		}
+		if p.resourceVersions != nil {
+			key := fmt.Sprint(raw["kind"]) + "/" + p.target.Deployment.Namespace + "/" + fmt.Sprint(metadata["name"])
+			rv, ok := p.resourceVersions[key]
+			if !ok || rv == "" {
+				return nil, errors.New("recovery resource inventory changed")
+			}
+			metadata["resourceVersion"] = rv
 		}
 		metadata["annotations"] = annotations
 		raw["metadata"] = metadata

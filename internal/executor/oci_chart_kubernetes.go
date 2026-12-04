@@ -25,7 +25,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		return Result{}, err
 	}
 	if live != nil {
-		if !appCenterWorkloadMatches(t, live, action, operation, station, org) {
+		if t.RecoveryBaselineID == "" && !appCenterWorkloadMatches(t, live, action, operation, station, org) {
 			return failed("CONFLICT", "Protected workload identity or ownership changed"), nil
 		}
 		if action == "install" && !sameImages(live, t.Deployment) {
@@ -36,7 +36,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		return failed("SERVICE_UNAVAILABLE", err.Error()), nil
 	}
 	creationOperation := operation
-	if live != nil && live.Annotations[appCenterOperationKey] != "" {
+	if t.RecoveryBaselineID == "" && live != nil && live.Annotations[appCenterOperationKey] != "" {
 		creationOperation = live.Annotations[appCenterOperationKey]
 	}
 	changed, err := k.Charts.Ensure(ctx, t, action, creationOperation, station, org)
