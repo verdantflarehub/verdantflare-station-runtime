@@ -19,8 +19,10 @@ import (
 	"helm.sh/helm/v3/pkg/release"
 	"helm.sh/helm/v3/pkg/storage/driver"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metameta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
@@ -255,6 +257,15 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	}
 	if current.Manifest != "" {
 		present, err := releaseResourcesPresent(cfg, current)
+		if err != nil && actionName == "upgrade" && !sameReleaseTarget(current, t.OCIChart.PackageDigest, vals) {
+			// A verified release may reconcile an image that was deployed early.
+			// All other controlled resources and fields must still match.
+			var target *appsv1.Deployment
+			target, err = renderedChartDeployment(manifest, t.Deployment.Name, t.Deployment.Namespace)
+			if err == nil {
+				present, err = releaseResourcesPresentWithTarget(cfg, current, target)
+			}
+		}
 		if err != nil {
 			return false, err
 		}
@@ -319,6 +330,10 @@ func releaseBoundToInstallation(rel *release.Release, t Target, station, org str
 }
 
 func releaseResourcesPresent(cfg *action.Configuration, rel *release.Release) (bool, error) {
+	return releaseResourcesPresentWithTarget(cfg, rel, nil)
+}
+
+func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.Release, target *appsv1.Deployment) (bool, error) {
 	if rel == nil || rel.Name == "" || rel.Namespace == "" {
 		return false, errors.New("Helm release identity is incomplete")
 	}
@@ -337,6 +352,12 @@ func releaseResourcesPresent(cfg *action.Configuration, rel *release.Release) (b
 			return false, err
 		}
 		kind := info.Mapping.GroupVersionKind.Kind
+		if target != nil && kind == "Deployment" && info.Name == target.Name && info.Namespace == target.Namespace {
+			expected, err = reconciledDeploymentExpectation(expected, info.Object, target)
+			if err != nil {
+				return false, err
+			}
+		}
 		matches, err := releaseResourceMatches(expected, info.Object, rel, kind)
 		if err != nil {
 			return false, err
@@ -346,6 +367,87 @@ func releaseResourcesPresent(cfg *action.Configuration, rel *release.Release) (b
 		}
 	}
 	return true, nil
+}
+
+func reconciledDeploymentExpectation(expected, live runtime.Object, target *appsv1.Deployment) (runtime.Object, error) {
+	want, err := runtime.DefaultUnstructuredConverter.ToUnstructured(expected)
+	if err != nil {
+		return nil, err
+	}
+	have, err := runtime.DefaultUnstructuredConverter.ToUnstructured(live)
+	if err != nil {
+		return nil, err
+	}
+	var observed appsv1.Deployment
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(have, &observed); err != nil {
+		return nil, err
+	}
+	if !sameImages(&observed, target) {
+		return nil, errors.New("live images differ from the verified reconciliation target")
+	}
+	for field, containers := range map[string][]corev1.Container{"containers": target.Spec.Template.Spec.Containers, "initContainers": target.Spec.Template.Spec.InitContainers} {
+		path := []string{"spec", "template", "spec", field}
+		items, _, err := unstructured.NestedSlice(want, path...)
+		if err != nil || len(items) != len(containers) {
+			return nil, errors.New("reconciliation container identity changed")
+		}
+		images := map[string]string{}
+		for _, c := range containers {
+			images[c.Name] = c.Image
+		}
+		for _, item := range items {
+			container, ok := item.(map[string]interface{})
+			if !ok {
+				return nil, errors.New("invalid reconciliation container")
+			}
+			name, _ := container["name"].(string)
+			image, exists := images[name]
+			if !exists {
+				return nil, errors.New("reconciliation container identity changed")
+			}
+			container["image"] = image
+		}
+		if len(items) > 0 {
+			if err := unstructured.SetNestedSlice(want, items, path...); err != nil {
+				return nil, err
+			}
+		}
+	}
+	oldLabel, _, _ := unstructured.NestedString(want, "metadata", "labels", "app.kubernetes.io/version")
+	if oldLabel != "" {
+		if observed.Labels["app.kubernetes.io/version"] != oldLabel && observed.Labels["app.kubernetes.io/version"] != target.Labels["app.kubernetes.io/version"] {
+			return nil, errors.New("reconciliation version label changed")
+		}
+		if err := unstructured.SetNestedField(want, observed.Labels["app.kubernetes.io/version"], "metadata", "labels", "app.kubernetes.io/version"); err != nil {
+			return nil, err
+		}
+	}
+	return &unstructured.Unstructured{Object: want}, nil
+}
+
+// Resolve builds the execution target from a historical template, whose labels
+// can lag the image. Reconciliation metadata must come from the verified render.
+func renderedChartDeployment(manifest, name, namespace string) (*appsv1.Deployment, error) {
+	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(manifest), 4096)
+	for {
+		var raw map[string]interface{}
+		if err := decoder.Decode(&raw); err != nil {
+			if err == io.EOF {
+				return nil, errors.New("rendered application Deployment is absent")
+			}
+			return nil, err
+		}
+		if raw["kind"] != "Deployment" {
+			continue
+		}
+		var deployment appsv1.Deployment
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &deployment); err != nil {
+			return nil, err
+		}
+		if deployment.Name == name && deployment.Namespace == namespace {
+			return &deployment, nil
+		}
+	}
 }
 
 func releaseResourceMatches(expected, live runtime.Object, rel *release.Release, kind string) (bool, error) {

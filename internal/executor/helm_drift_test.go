@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/kubernetes/scheme"
 	restfake "k8s.io/client-go/rest/fake"
@@ -70,6 +72,151 @@ func TestSameChartMissingResourceNeedsRecovery(t *testing.T) {
 	present, err := releaseResourcesPresent(cfg, rel)
 	if err != nil || present {
 		t.Fatalf("missing resource must enter recovery: present=%v err=%v", present, err)
+	}
+}
+
+func TestReconcileOnlyExactVerifiedImageDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name, live, target string
+		valid              bool
+	}{
+		{"already at target", "example/app:v0.2.16", "example/app:v0.2.16", true},
+		{"unregistered newer image", "example/app:v0.2.17", "example/app:v0.2.16", false},
+		{"cannot downgrade live image", "example/app:v0.2.16", "example/app:v0.2.15", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, rel := driftCheckInfo("example/app:v0.2.15", tc.live, false)
+			target := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "vf"}, Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: tc.target}}}}}}
+			present, err := releaseResourcesPresentWithTarget(cfg, rel, target)
+			if tc.valid && (!present || err != nil) || !tc.valid && (present || err == nil) {
+				t.Fatalf("present=%v err=%v", present, err)
+			}
+		})
+	}
+}
+
+func TestReconcilePreservesNonImageFieldChecks(t *testing.T) {
+	cfg, rel := driftCheckInfo("example/app:v0.2.15", "example/app:v0.2.16", false)
+	want := cfg.KubeClient.(driftCheckKube).resources[0].Object.(*appsv1.Deployment)
+	want.Spec.Template.Spec.ServiceAccountName = "original-service-account"
+	target := want.DeepCopy()
+	target.Spec.Template.Spec.Containers[0].Image = "example/app:v0.2.16"
+	if present, err := releaseResourcesPresentWithTarget(cfg, rel, target); err == nil || present {
+		t.Fatal("non-image service account drift was accepted")
+	}
+}
+
+func TestReconcileAcceptsOnlyOldOrVerifiedVersionLabel(t *testing.T) {
+	for _, version := range []string{"0.2.15", "0.2.16", "0.2.17"} {
+		t.Run(version, func(t *testing.T) {
+			cfg, rel := driftCheckInfo("example/app:v0.2.15", "example/app:v0.2.16", false)
+			info := cfg.KubeClient.(driftCheckKube).resources[0]
+			want := info.Object.(*appsv1.Deployment)
+			want.Labels = map[string]string{"app.kubernetes.io/version": "0.2.15"}
+			client := info.Client.(*restfake.RESTClient)
+			var live appsv1.Deployment
+			if err := json.NewDecoder(client.Resp.Body).Decode(&live); err != nil {
+				t.Fatal(err)
+			}
+			live.Labels["app.kubernetes.io/version"] = version
+			raw, _ := json.Marshal(live)
+			client.Resp.Body = io.NopCloser(strings.NewReader(string(raw)))
+			target := want.DeepCopy()
+			target.Labels["app.kubernetes.io/version"] = "0.2.16"
+			target.Spec.Template.Spec.Containers[0].Image = "example/app:v0.2.16"
+			present, err := releaseResourcesPresentWithTarget(cfg, rel, target)
+			if version == "0.2.17" {
+				if err == nil || present {
+					t.Fatal("unknown version label was accepted")
+				}
+			} else if err != nil || !present {
+				t.Fatalf("valid version label rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestReconcileUsesRenderedLabelsInsteadOfHistoricalTemplate(t *testing.T) {
+	cfg, rel := driftCheckInfo("example/app:v0.2.15", "example/app:v0.2.16", false)
+	info := cfg.KubeClient.(driftCheckKube).resources[0]
+	want := info.Object.(*appsv1.Deployment)
+	want.Labels = map[string]string{"app.kubernetes.io/version": "0.2.15"}
+	client := info.Client.(*restfake.RESTClient)
+	var live appsv1.Deployment
+	if err := json.NewDecoder(client.Resp.Body).Decode(&live); err != nil {
+		t.Fatal(err)
+	}
+	live.Labels["app.kubernetes.io/version"] = "0.2.16"
+	raw, _ := json.Marshal(live)
+	client.Resp.Body = io.NopCloser(strings.NewReader(string(raw)))
+	// This is what OCI Resolve can carry from the historical base template.
+	historical := want.DeepCopy()
+	historical.Labels["app.kubernetes.io/version"] = "0.2.0"
+	historical.Spec.Template.Spec.Containers[0].Image = "example/app:v0.2.16"
+	rendered := historical.DeepCopy()
+	rendered.APIVersion, rendered.Kind = "apps/v1", "Deployment"
+	rendered.Labels["app.kubernetes.io/version"] = "0.2.16"
+	raw, _ = json.Marshal(rendered)
+	target, err := renderedChartDeployment(string(raw), historical.Name, historical.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if present, err := releaseResourcesPresentWithTarget(cfg, rel, target); err != nil || !present {
+		t.Fatalf("verified render could not reconcile stale template: %v", err)
+	}
+	if historical.Labels["app.kubernetes.io/version"] != "0.2.0" {
+		t.Fatal("historical template was mutated")
+	}
+}
+
+func TestUpgradeUsesActualContainerVersionFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name, live, target string
+		valid              bool
+	}{
+		{"same pinned image", "example/app:server-v0.2.16", "example/app:server-v0.2.16", true},
+		{"forward numeric", "example/app:server-v0.2.9", "example/app:server-v0.2.16", true},
+		{"forward minor", "example/app:server-v0.2.99", "example/app:server-v0.3.0", true},
+		{"live newer than registration", "example/app:server-v0.2.17", "example/app:server-v0.2.16", false},
+		{"unknown mutable tag", "example/app:latest", "example/app:server-v0.2.16", false},
+		{"repository changed", "example/old:server-v0.2.15", "example/app:server-v0.2.16", false},
+		{"component changed", "example/app:other-v0.2.15", "example/app:server-v0.2.16", false},
+		{"same opaque image", "example/app:pinned", "example/app:pinned", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: tc.live}}}}}}
+			target := live.DeepCopy()
+			target.Spec.Template.Spec.Containers[0].Image = tc.target
+			if upgradeImagesAllowed(live, target) != tc.valid {
+				t.Fatal("incorrect actual version comparison")
+			}
+			live.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "prepare", Image: "example/prepare:v1.0.2"}}
+			target.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "prepare", Image: "example/prepare:v1.0.1"}}
+			if upgradeImagesAllowed(live, target) {
+				t.Fatal("init container downgrade was accepted")
+			}
+		})
+	}
+}
+
+func TestProtectedUpgradeRejectsDowngradeAndContainerGroupSwap(t *testing.T) {
+	live := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "vf", UID: types.UID("bound-uid"), Annotations: map[string]string{
+		ownerKey: "station", orgKey: "org", appKey: "app", hashKey: strings.Repeat("a", 64), installationKey: "installation",
+	}}, Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "app", Image: "example/app:v0.2.17"}}, InitContainers: []corev1.Container{{Name: "setup", Image: "example/setup:v0.1.0"}},
+	}}}}
+	target := Target{AppID: "app", InstallationID: "installation", ExpectedUID: "bound-uid", OCIChart: &OCIChartMeta{}, Deployment: live.DeepCopy()}
+	target.Deployment.Spec.Template.Spec.Containers[0].Image = "example/app:v0.2.16"
+	if appCenterWorkloadMatches(target, live, "upgrade", "operation", "station", "org") {
+		t.Fatal("protected upgrade accepted a stale registered version below live image")
+	}
+	target.Deployment = live.DeepCopy()
+	if !appCenterWorkloadMatches(target, live, "upgrade", "operation", "station", "org") {
+		t.Fatal("same-image metadata reconciliation was rejected")
+	}
+	target.Deployment.Spec.Template.Spec.Containers, target.Deployment.Spec.Template.Spec.InitContainers = target.Deployment.Spec.Template.Spec.InitContainers, target.Deployment.Spec.Template.Spec.Containers
+	if appCenterWorkloadMatches(target, live, "upgrade", "operation", "station", "org") {
+		t.Fatal("regular/init container identity swap was accepted")
 	}
 }
 

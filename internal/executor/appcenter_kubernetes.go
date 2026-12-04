@@ -2,6 +2,8 @@ package executor
 
 import (
 	"context"
+	"strconv"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,9 +44,9 @@ func serviceCompatible(t Target, wanted, live *corev1.Service) bool {
 
 func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operation, station, org string) bool {
 	compatible := workloadCompatible(t, live)
-	if !compatible && t.OCIChart != nil && action == "upgrade" {
+	if t.OCIChart != nil && action == "upgrade" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
-			len(live.Spec.Template.Spec.Containers) == len(t.Deployment.Spec.Template.Spec.Containers)
+			upgradeImagesAllowed(live, t.Deployment)
 	}
 	if (live.DeletionTimestamp != nil && action != "delete") || !ownedWorkload(live.Annotations, t, station, org) || !compatible {
 		return false
@@ -53,6 +55,71 @@ func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operati
 		return live.Annotations[appCenterOperationKey] == operation
 	}
 	return (action == "start" || action == "stop" || action == "restart" || action == "delete" || action == "upgrade") && string(live.UID) == t.ExpectedUID
+}
+
+// Compare actual container versions rather than a potentially stale installation
+// or Helm version. Unknown image migrations require an explicit migration path.
+func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
+	for _, pair := range [][2][]corev1.Container{
+		{live.Spec.Template.Spec.Containers, target.Spec.Template.Spec.Containers},
+		{live.Spec.Template.Spec.InitContainers, target.Spec.Template.Spec.InitContainers},
+	} {
+		if len(pair[0]) != len(pair[1]) {
+			return false
+		}
+		images := map[string]string{}
+		for _, c := range pair[1] {
+			images[c.Name] = c.Image
+		}
+		for _, c := range pair[0] {
+			image, ok := images[c.Name]
+			if !ok {
+				return false
+			}
+			if c.Image == image {
+				continue
+			}
+			family, current, ok := stableImageVersion(c.Image)
+			nextFamily, next, nextOK := stableImageVersion(image)
+			if !ok || !nextOK || family != nextFamily {
+				return false
+			}
+			for i := range current {
+				if next[i] < current[i] {
+					return false
+				}
+				if next[i] > current[i] {
+					break
+				}
+			}
+		}
+	}
+	return true
+}
+
+func stableImageVersion(image string) (string, [3]uint64, bool) {
+	var version [3]uint64
+	i := strings.LastIndex(image, ":")
+	if i <= strings.LastIndex(image, "/") || strings.Contains(image, "@") {
+		return "", version, false
+	}
+	tag, prefix := image[i+1:], ""
+	if j := strings.LastIndex(tag, "-v"); j >= 0 {
+		prefix, tag = tag[:j+2], tag[j+2:]
+	} else if strings.HasPrefix(tag, "v") {
+		prefix, tag = "v", tag[1:]
+	}
+	if !versionPattern.MatchString(tag) {
+		return "", version, false
+	}
+	for n, part := range strings.Split(tag, ".") {
+		value, err := strconv.ParseUint(part, 10, 64)
+		if err != nil || len(part) > 1 && part[0] == '0' {
+			return "", version, false
+		}
+		version[n] = value
+	}
+	return image[:i+1] + prefix, version, true
 }
 
 func appCenterServiceMatches(t Target, wanted, live *corev1.Service, action, operation, station, org string) bool {
