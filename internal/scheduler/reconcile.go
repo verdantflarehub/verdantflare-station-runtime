@@ -2780,6 +2780,9 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 	if len(cacheRaw) > 0 {
 		_ = json.Unmarshal(cacheRaw, &cacheMap)
 	}
+	if cacheMap["guard_seal"] != nil {
+		return LeaseDecision{}, ErrLeaseInactive
+	}
 	cacheMap["last_rel_key"] = req.IdempotencyKey
 	cacheMap["last_rel_sha256"] = reqHash
 	newCacheRaw, _ := json.Marshal(cacheMap)
@@ -3712,6 +3715,13 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 	var outcomes []leaseOutcome
 
 	for _, l := range leases {
+		if l.BlockingReason == "guard_sealed" {
+			_, err := s.guard(ctx, CallerIdentity{Kind: CallerAdmin}, GuardRequest{LeaseID: l.LeaseID, Generation: l.FencingToken, WorkerUID: l.PodUID}, "reclaim")
+			if err != nil && !errors.Is(err, ErrNodeStateUnknown) && !errors.Is(err, ErrReclaimQuarantined) {
+				return err
+			}
+			continue
+		}
 		expired := !l.ExpiresAt.After(now)
 		podGone := obs.LivePodUIDs != nil && l.PodUID != "" && !obs.LivePodUIDs[l.PodUID]
 

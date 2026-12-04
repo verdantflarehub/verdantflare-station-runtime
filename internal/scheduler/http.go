@@ -124,6 +124,18 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	path := r.URL.Path
 	switch {
+	case r.Method == http.MethodPost && (path == "/internal/v1/gpu-guard/seal" || path == "/internal/v1/gpu-guard/reclaim"):
+		var req GuardRequest
+		if DecodeJSONObject(r.Body, maxBodyBytes, &req) != nil {
+			writeMappedError(w, ErrInvalidRequest)
+			return
+		}
+		receipt, err := h.Service.guard(r.Context(), caller, req, strings.TrimPrefix(path, "/internal/v1/gpu-guard/"))
+		if err != nil {
+			writeMappedError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, receipt)
 	case r.Method == http.MethodPost && path == "/internal/v1/gpu-scheduler/leases/acquire":
 		var req AcquireRequest
 		if DecodeJSONObject(r.Body, maxBodyBytes, &req) != nil {
