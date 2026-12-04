@@ -69,9 +69,9 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		return nil, status.Error(codes.Unavailable, "Runtime busy")
 	}
 	out := &pb.AppProgress{OperationId: in.OperationId, Status: "running", Phase: "checking"}
-	var savedHash, targetHash []byte
+	var savedHash, targetHash, savedBinding []byte
 	var created time.Time
-	err = tx.QueryRow(ctx, `SELECT request_hash,target_hash,status,phase,error_code,error_message,created_at FROM station.runtime_app_executions WHERE operation_id=$1`, in.OperationId).Scan(&savedHash, &targetHash, &out.Status, &out.Phase, &out.ErrorCode, &out.ErrorMessage, &created)
+	err = tx.QueryRow(ctx, `SELECT request_hash,target_hash,status,phase,error_code,error_message,created_at,target_binding FROM station.runtime_app_executions WHERE operation_id=$1`, in.OperationId).Scan(&savedHash, &targetHash, &out.Status, &out.Phase, &out.ErrorCode, &out.ErrorMessage, &created, &savedBinding)
 	if err == nil {
 		// A removed registration must still allow an exact terminal replay. Both
 		// known wire formats are checked against the saved digest, never rewritten.
@@ -87,7 +87,13 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 	}
 	// Exact terminal replay above does not depend on live discovery or a remaining baseline.
 	bases := s.Targets
-	if guard != nil {
+	if guard != nil && len(savedBinding) > 0 {
+		stored, decodeErr := decodeAppCenterTarget(savedBinding, in.AppId, in.AppVersion, targetHash)
+		if decodeErr != nil {
+			return nil, status.Error(codes.FailedPrecondition, "Accepted execution binding changed")
+		}
+		bases = map[string]Target{in.AppId + "@" + in.AppVersion: stored}
+	} else if guard != nil {
 		var resolveErr error
 		bases, resolveErr = s.protectedBases(ctx, in, guard)
 		if resolveErr != nil {
@@ -95,10 +101,17 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		}
 	}
 	target, targetExists = bases[in.AppId+"@"+in.AppVersion]
-	if guard != nil && s.Charts != nil && (!targetExists || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest) {
-		if ociTarget, ok := s.Charts.Resolve(ctx, bases, in.AppId, in.AppVersion, guard.ReleaseDigest, guard.TemplateDigest); ok {
-			target, targetExists = ociTarget, true
+	_, registeredBase := findBaseTarget(s.Targets, in.AppId, in.AppVersion)
+	needsOCI := guard != nil && (!targetExists || len(savedBinding) > 0 || guard.SchemaVersion >= 2 || !registeredBase || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest)
+	if needsOCI {
+		if s.Charts == nil {
+			return nil, status.Error(codes.Unavailable, "Fixed OCI source unavailable; retry original operation")
 		}
+		ociTarget, ok := s.Charts.Resolve(ctx, bases, in.AppId, in.AppVersion, guard.ReleaseDigest, guard.TemplateDigest)
+		if !ok {
+			return nil, status.Error(codes.Unavailable, "Fixed OCI source unavailable; retry original operation")
+		}
+		target, targetExists = ociTarget, true
 	}
 	// Do not accept a new execution while a conversion is active: an accepted
 	// ordinary execution would otherwise block the converter's own recovery.
@@ -151,7 +164,15 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		if busy {
 			return nil, status.Error(codes.Aborted, "Application has an active execution")
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO station.runtime_app_executions(operation_id,station_id,organization_id,user_id,request_hash,app_id,app_version,action,target_hash,status,phase) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'running','checking')`, in.OperationId, in.StationId, in.OrganizationId, in.UserId, hash[:], in.AppId, in.AppVersion, in.Action, target.Hash[:])
+		var stored []byte
+		if guard != nil {
+			var encodeErr error
+			stored, encodeErr = encodeAppCenterTarget(target)
+			if encodeErr != nil {
+				return nil, status.Error(codes.FailedPrecondition, "Cannot bind accepted OCI target")
+			}
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO station.runtime_app_executions(operation_id,station_id,organization_id,user_id,request_hash,app_id,app_version,action,target_hash,status,phase,target_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'running','checking',$10)`, in.OperationId, in.StationId, in.OrganizationId, in.UserId, hash[:], in.AppId, in.AppVersion, in.Action, target.Hash[:], stored)
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, "Cannot record runtime execution")
 		}

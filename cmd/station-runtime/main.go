@@ -415,6 +415,9 @@ func run() int {
 		if e != nil || id != station || !table {
 			return errors.New("database not ready")
 		}
+		if e = executor.CheckAppCenterBindingSchema(c, pool); e != nil {
+			return e
+		}
 		if profiles != nil {
 			if e = pool.QueryRow(c, `SELECT to_regclass('station.runtime_instance_executions') IS NOT NULL AND to_regclass('station.runtime_instance_workspaces') IS NOT NULL AND to_regclass('station.app_instance_workspaces') IS NOT NULL`).Scan(&table); e != nil || !table {
 				return errors.New("instance migrations not ready")

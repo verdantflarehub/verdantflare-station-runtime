@@ -20,9 +20,9 @@ type installedBaseVerifier struct {
 	calls int
 }
 
-func (v *installedBaseVerifier) InstalledOCIBase(_ context.Context, target Target, _ string, _ string) (*appsv1.Deployment, error) {
+func (v *installedBaseVerifier) InstalledOCIBase(_ context.Context, target Target, _ string, _ string) (Target, error) {
 	v.calls++
-	return target.Deployment.DeepCopy(), v.err
+	return target, v.err
 }
 
 func TestRecoveryMissingLegacyBaseRequiresExactEvidence(t *testing.T) {
@@ -113,10 +113,10 @@ type fixtureInstalledBase struct {
 	client  *fake.Clientset
 }
 
-func (v fixtureInstalledBase) InstalledOCIBase(ctx context.Context, target Target, station, org string) (*appsv1.Deployment, error) {
+func (v fixtureInstalledBase) InstalledOCIBase(ctx context.Context, target Target, station, org string) (Target, error) {
 	live, err := v.client.AppsV1().Deployments(target.Deployment.Namespace).Get(ctx, target.Deployment.Name, metav1.GetOptions{})
 	if err != nil {
-		return nil, err
+		return Target{}, err
 	}
 	v.fixture.kube.live["Deployment/vf/app-manager"] = live
 	return installedOCIBaseProof(v.fixture.cfg, v.fixture.current, target, station, org)

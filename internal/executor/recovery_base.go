@@ -17,6 +17,7 @@ import (
 
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/recoverybaseline"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -86,7 +87,19 @@ func (s *Service) recoveryBases(ctx context.Context, app, version, installation,
 	for key, t := range s.Targets {
 		bases[key] = t
 	}
-	bases[app+"@"+version] = Target{AppID: app, Version: version, Deployment: live.DeepCopy()}
+	base := Target{AppID: app, Version: version, Deployment: live.DeepCopy()}
+	if err == nil {
+		for key := range b.Resources {
+			parts := strings.Split(key, "/")
+			if len(parts) == 3 && parts[0] == "Service" {
+				if parts[1] != live.Namespace {
+					return nil, errors.New("recovery Service outside bound namespace")
+				}
+				base.Services = append(base.Services, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: parts[1], Name: parts[2]}})
+			}
+		}
+	}
+	bases[app+"@"+version] = base
 	return bases, nil
 }
 
@@ -104,7 +117,7 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 		return nil, errors.New("protected installation base unavailable")
 	}
 	verifier, ok := driver.Charts.(interface {
-		InstalledOCIBase(context.Context, Target, string, string) (*appsv1.Deployment, error)
+		InstalledOCIBase(context.Context, Target, string, string) (Target, error)
 	})
 	if !ok {
 		return nil, errors.New("recovered installation proof unavailable")
@@ -135,7 +148,7 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 			if err != nil {
 				return nil, err
 			}
-			candidate.Deployment = expected
+			candidate = expected
 			if base != nil {
 				return nil, errors.New("multiple recovered installation bases")
 			}
@@ -152,60 +165,70 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 	out[in.AppId+"@"+in.AppVersion] = *base
 	return out, nil
 }
-func (h *HelmLifecycle) InstalledOCIBase(ctx context.Context, t Target, station, org string) (*appsv1.Deployment, error) {
+func (h *HelmLifecycle) InstalledOCIBase(ctx context.Context, t Target, station, org string) (Target, error) {
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return Target{}, ctx.Err()
 	}
 	cfg, err := h.configuration(t.Deployment.Namespace)
 	if err != nil {
-		return nil, err
+		return Target{}, err
 	}
 	rel, err := cfg.Releases.Last(t.AppID)
 	if err != nil {
-		return nil, err
+		return Target{}, err
 	}
 	return installedOCIBaseProof(cfg, rel, t, station, org)
 }
-func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Target, station, org string) (*appsv1.Deployment, error) {
+func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Target, station, org string) (Target, error) {
 	if rel == nil || t.Deployment == nil {
-		return nil, errors.New("fixed OCI installation absent")
+		return Target{}, errors.New("fixed OCI installation absent")
 	}
 	bound, _ := rel.Config["station"].(map[string]interface{})
 	hash, err := hex.DecodeString(t.Deployment.Annotations[hashKey])
 	if err != nil || len(hash) != 32 {
-		return nil, errors.New("installation has no fixed OCI template")
+		return Target{}, errors.New("installation has no fixed OCI template")
 	}
 	copy(t.Hash[:], hash)
 	t.OCIChart = &OCIChartMeta{PackageDigest: "sha256:" + t.Deployment.Annotations[hashKey]}
 	if requireDeployedRelease(rel, t.Deployment.Namespace) != nil || !releaseBoundToInstallation(rel, t, station, org) || bound["templateHash"] != t.Deployment.Annotations[hashKey] || releasePackageDigest(rel) != t.OCIChart.PackageDigest || checkChartManifest(t, rel.Manifest, chartValues(t, station, org)) != nil {
-		return nil, errors.New("fixed OCI installation binding changed")
+		return Target{}, errors.New("fixed OCI installation binding changed")
 	}
 	expected, err := renderedChartDeployment(rel.Manifest, t.Deployment.Name, t.Deployment.Namespace)
 	if err != nil {
-		return nil, err
+		return Target{}, err
 	}
+	out := t
+	out.Deployment = expected
+	out.Services = nil
 	resources, err := cfg.KubeClient.Build(strings.NewReader(rel.Manifest), false)
 	if err != nil {
-		return nil, err
+		return Target{}, err
 	}
 	for _, info := range resources {
 		wanted := info.Object.DeepCopyObject()
 		if err := info.Get(); err != nil {
-			return nil, err
+			return Target{}, err
 		}
 		kind := info.Mapping.GroupVersionKind.Kind
+		if kind == "Service" {
+			a, _ := meta.Accessor(wanted)
+			if a == nil {
+				return Target{}, errors.New("invalid installed Service")
+			}
+			out.Services = append(out.Services, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: a.GetName(), Namespace: a.GetNamespace()}})
+		}
 		if kind == "Deployment" && info.Namespace == t.Deployment.Namespace && info.Name == t.Deployment.Name {
 			a, _ := meta.Accessor(info.Object)
 			if a == nil || string(a.GetUID()) != t.ExpectedUID {
-				return nil, errors.New("installed workload UID changed")
+				return Target{}, errors.New("installed workload UID changed")
 			}
 			want, err := runtime.DefaultUnstructuredConverter.ToUnstructured(wanted)
 			if err != nil {
-				return nil, err
+				return Target{}, err
 			}
 			have, err := runtime.DefaultUnstructuredConverter.ToUnstructured(info.Object)
 			if err != nil {
-				return nil, err
+				return Target{}, err
 			}
 			desired, found, _ := unstructured.NestedInt64(want, "spec", "replicas")
 			if !found || desired < 1 {
@@ -215,28 +238,28 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 			expected.Spec.Replicas = &desiredReplica
 			observed, found, _ := unstructured.NestedInt64(have, "spec", "replicas")
 			if !found || observed != 0 && observed != desired {
-				return nil, errors.New("installed replicas differ from lifecycle states")
+				return Target{}, errors.New("installed replicas differ from lifecycle states")
 			}
 			if err := unstructured.SetNestedField(want, observed, "spec", "replicas"); err != nil {
-				return nil, err
+				return Target{}, err
 			}
 			const key = "station.verdantflare.com/restart-operation"
 			value, found, _ := unstructured.NestedString(have, "spec", "template", "metadata", "annotations", key)
 			if found {
 				operation, err := uuid.Parse(value)
 				if err != nil || operation.Version() != 7 || operation.String() != value {
-					return nil, errors.New("invalid lifecycle restart marker")
+					return Target{}, errors.New("invalid lifecycle restart marker")
 				}
 				if err := unstructured.SetNestedField(want, value, "spec", "template", "metadata", "annotations", key); err != nil {
-					return nil, err
+					return Target{}, err
 				}
 			}
 			wanted = &unstructured.Unstructured{Object: want}
 		}
 		matches, err := releaseResourceMatches(wanted, info.Object, rel, kind)
 		if err != nil || !matches {
-			return nil, errors.New("fixed OCI installation resources changed")
+			return Target{}, errors.New("fixed OCI installation resources changed")
 		}
 	}
-	return expected, nil
+	return out, nil
 }
