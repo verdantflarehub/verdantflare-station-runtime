@@ -38,6 +38,8 @@ type ChartLifecycle interface {
 
 type HelmLifecycle struct {
 	Getter genericclioptions.RESTClientGetter
+	// activityProbe overrides the channel upgrade gate transport in tests.
+	activityProbe *channelActivityProbe
 }
 
 const helmPendingGrace = 6 * time.Minute
@@ -324,6 +326,15 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	}
 	if actionName == "install" && current.Manifest != "" && !reflect.DeepEqual(current.Config, vals) {
 		return false, errors.New("existing Helm release has different installation values")
+	}
+	if actionName == "upgrade" && current.Manifest != "" {
+		probe := defaultChannelActivityProbe()
+		if h.activityProbe != nil {
+			probe = *h.activityProbe
+		}
+		if err := checkChannelActivity(ctx, current, t.AppID, t.Deployment.Namespace, probe); err != nil {
+			return false, err
+		}
 	}
 	upgrade := action.NewUpgrade(cfg)
 	upgrade.Namespace = t.Deployment.Namespace

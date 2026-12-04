@@ -44,6 +44,9 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		if ctx.Err() != nil {
 			return Result{}, err
 		}
+		if result, ok := channelActivityResult(err); ok {
+			return result, nil
+		}
 		return failed("SERVICE_UNAVAILABLE", "Helm execution failed: "+err.Error()), nil
 	}
 	if changed {
