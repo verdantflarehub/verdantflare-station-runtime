@@ -410,3 +410,20 @@ func TestNetworkPolicyEmptyRulesAndExtraPermissions(t *testing.T) {
 		t.Fatal("implicit direction was normalized")
 	}
 }
+
+func TestUpgradeRetainsStrictRuntimeGPUGrantPolicy(t *testing.T) {
+	previous := &chart.Chart{Values: map[string]interface{}{"runtime": map[string]interface{}{"minFreeVramMib": "28672"}}}
+	next := &chart.Chart{Values: map[string]interface{}{"runtime": map[string]interface{}{"minFreeVramMib": "28672"}}}
+	current := &release.Release{Chart: previous, Config: map[string]interface{}{"runtime": map[string]interface{}{"minFreeVramMib": "28672", "gpuGrantPolicy": "require"}}}
+	values := map[string]interface{}{}
+	if err := preserveUpgradeSiteValues(current, next, values); err != nil {
+		t.Fatal(err)
+	}
+	if values["runtime"].(map[string]interface{})["gpuGrantPolicy"] != "require" {
+		t.Fatal("strict GPU grant policy was silently dropped")
+	}
+	next.Values["runtime"].(map[string]interface{})["minFreeVramMib"] = "1024"
+	if err := preserveUpgradeSiteValues(current, next, map[string]interface{}{}); err == nil {
+		t.Fatal("changed runtime resource defaults accepted without proof")
+	}
+}

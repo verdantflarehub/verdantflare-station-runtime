@@ -85,7 +85,7 @@ func preserveUpgradeSiteValuesWithRender(current *release.Release, next *chart.C
 	}
 	conflicts := map[string]interface{}{}
 	firstConflict := ""
-	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "storage", "persistence", "pvcs"} {
+	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "runtime", "storage", "persistence", "pvcs"} {
 		override, exists := current.Config[key]
 		if !exists {
 			continue
