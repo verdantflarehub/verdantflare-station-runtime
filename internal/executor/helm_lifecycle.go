@@ -84,6 +84,12 @@ func preserveUpgradeSiteValues(current *release.Release, next *chart.Chart, valu
 		}
 		oldDefault, oldExists := current.Chart.Values[key]
 		newDefault, newExists := next.Values[key]
+		// A previously explicit value may have become the target default.
+		// Dropping that redundant override uses only the verified target and
+		// avoids treating a newly packaged default as an unresolved site change.
+		if newExists && reflect.DeepEqual(override, newDefault) {
+			continue
+		}
 		if !oldExists || !newExists || !reflect.DeepEqual(oldDefault, newDefault) {
 			return fmt.Errorf("Chart default for %s changed; review environment values before upgrade", key)
 		}

@@ -156,8 +156,37 @@ func TestUpgradePreservesVerifiedSiteValuesWithoutOldVersion(t *testing.T) {
 	if current.Config["services"].(map[string]interface{})["endpoint"] != "site" {
 		t.Fatal("target mutation changed the stored release")
 	}
-	next.Values["storage"] = map[string]interface{}{"create": true}
+	next.Values["storage"] = map[string]interface{}{"create": true, "class": "new-default"}
 	if err := preserveUpgradeSiteValues(current, next, map[string]interface{}{}); err == nil || !strings.Contains(err.Error(), "storage changed") {
 		t.Fatalf("changed Chart default should stop upgrade: %v", err)
+	}
+}
+
+func TestUpgradeDropsSiteOverrideThatBecameTargetDefault(t *testing.T) {
+	// Speech 0.2.10 was installed before the CosyVoice3 field was packaged.
+	// An emergency override added the field, and the fixed Chart now declares
+	// exactly that configuration. It must be adopted without changing it.
+	old := &chart.Chart{Values: map[string]interface{}{
+		"gpuTask": map[string]interface{}{"deployment": "speech-indextts2", "idleSeconds": "600"},
+	}}
+	defaults := map[string]interface{}{"deployment": "speech-indextts2", "idleSeconds": "600", "cosyvoice3Deployment": "speech-cosyvoice3"}
+	next := &chart.Chart{Values: map[string]interface{}{"gpuTask": defaults}}
+	current := &release.Release{Chart: old, Config: map[string]interface{}{
+		"gpuTask": map[string]interface{}{"deployment": "speech-indextts2", "idleSeconds": "600", "cosyvoice3Deployment": "speech-cosyvoice3"},
+	}}
+	target := map[string]interface{}{"appVersion": "0.2.16"}
+	if err := preserveUpgradeSiteValues(current, next, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := target["gpuTask"]; exists {
+		t.Fatal("redundant override should use the verified Chart default")
+	}
+	if target["appVersion"] != "0.2.16" || len(defaults) != 3 {
+		t.Fatal("verified target or default was modified")
+	}
+	// A real site customization still cannot cross changed defaults silently.
+	current.Config["gpuTask"].(map[string]interface{})["idleSeconds"] = "1200"
+	if err := preserveUpgradeSiteValues(current, next, map[string]interface{}{}); err == nil {
+		t.Fatal("conflicting customization was accepted")
 	}
 }
