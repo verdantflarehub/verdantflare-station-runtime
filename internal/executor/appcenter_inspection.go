@@ -19,7 +19,7 @@ type AppCenterInspector interface {
 
 func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) (*pb.AppCenterObservation, error) {
 	invalid := status.Error(codes.InvalidArgument, "Invalid protected inspection")
-	if in == nil || proto.Size(in) > 4096 || len(in.ProtoReflect().GetUnknown()) != 0 || in.SchemaVersion != 1 ||
+	if in == nil || proto.Size(in) > 4096 || len(in.ProtoReflect().GetUnknown()) != 0 || !appCenterProtocolSupported(in.SchemaVersion, in.Action) ||
 		!validName(in.AppId) || !versionPattern.MatchString(in.AppVersion) || len(in.AppVersion) > 64 || !appCenterDigest.MatchString(in.TemplateDigest) {
 		return nil, invalid
 	}
@@ -53,7 +53,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	}
 	if !exists || t.Deployment == nil || t.AppID != in.AppId || t.Version != in.AppVersion ||
 		in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:]) || !validInstallationBindings(t) ||
-		t.DiskBytes > 0 || len(t.Models) > 0 {
+		t.DiskBytes > 0 || len(t.Models) > 0 || (in.SchemaVersion == 2 && t.OCIChart == nil) {
 		return nil, status.Error(codes.FailedPrecondition, "Protected execution template or preparation support unavailable")
 	}
 	if in.Action == "start" || in.Action == "stop" || in.Action == "restart" || in.Action == "delete" || in.Action == "upgrade" {
@@ -68,7 +68,11 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	if !ok {
 		return nil, status.Error(codes.Unimplemented, "Protected inspection driver unavailable")
 	}
-	return inspector.InspectAppCenter(ctx, t, in.Action, in.StationId, in.OrganizationId)
+	out, err := inspector.InspectAppCenter(ctx, t, in.Action, in.StationId, in.OrganizationId)
+	if err == nil && out != nil {
+		out.SchemaVersion = in.SchemaVersion
+	}
+	return out, err
 }
 
 // No database, creation marker or synthetic installation is needed to inspect

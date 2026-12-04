@@ -36,7 +36,7 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 	}
 	c, g := in.Command, in.Guard
 	id, err := uuid.Parse(c.InstallationId)
-	if err != nil || id.Version() != 7 || id.String() != c.InstallationId || g.SchemaVersion != 1 ||
+	if err != nil || id.Version() != 7 || id.String() != c.InstallationId || !appCenterProtocolSupported(g.SchemaVersion, c.Action) ||
 		!appCenterDigest.MatchString(g.ReleaseDigest) || !appCenterDigest.MatchString(g.TemplateDigest) || !appCenterDigest.MatchString(g.PolicyRevision) ||
 		c.ExpectedWorkloadUid != "" || c.PreinstalledRelease != nil {
 		return invalid
@@ -57,6 +57,12 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 	return nil
 }
 
+// Version 2 fences same-version recovery against rollback to an executor that
+// predates the live-image version floor. Other commands retain protocol 1.
+func appCenterProtocolSupported(version uint32, action string) bool {
+	return version == 1 || version == 2 && action == "upgrade"
+}
+
 func appCenterOperationHash(in *pb.AppCenterRequest) [32]byte {
 	copy := proto.Clone(in).(*pb.AppCenterRequest)
 	copy.Command.RequestId = ""
@@ -65,6 +71,9 @@ func appCenterOperationHash(in *pb.AppCenterRequest) [32]byte {
 }
 
 func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) (Target, error) {
+	if guard.SchemaVersion == 2 && t.OCIChart == nil {
+		return Target{}, status.Error(codes.FailedPrecondition, "Recovery requires a verified OCI release")
+	}
 	if guard.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:]) {
 		return Target{}, status.Error(codes.FailedPrecondition, "Protected execution template changed")
 	}
