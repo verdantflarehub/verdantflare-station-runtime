@@ -102,7 +102,9 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 	}
 	target, targetExists = bases[in.AppId+"@"+in.AppVersion]
 	_, registeredBase := findBaseTarget(s.Targets, in.AppId, in.AppVersion)
-	needsOCI := guard != nil && (!targetExists || len(savedBinding) > 0 || guard.SchemaVersion >= 2 || !registeredBase || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest)
+	// Historical protocol-1 static executions still report a changed template
+	// as a durable conflict. Only a real OCI execution needs registry retries.
+	needsOCI := guard != nil && (len(savedBinding) > 0 || guard.SchemaVersion >= 2 || !registeredBase || (s.Charts != nil && (!targetExists || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest)))
 	if needsOCI {
 		if s.Charts == nil {
 			return nil, status.Error(codes.Unavailable, "Fixed OCI source unavailable; retry original operation")
