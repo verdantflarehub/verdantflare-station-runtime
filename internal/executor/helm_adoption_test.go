@@ -226,6 +226,11 @@ func TestAdoptionResumesRecognizedPartialHelmFailure(t *testing.T) {
 	if err != nil || done || len(rvs) != len(f.baseline.Resources) {
 		t.Fatalf("same-operation retry was not authorized: %v", err)
 	}
+	next.Info.Status = release.StatusPendingUpgrade
+	if _, _, _, err := h.recoveryProof(context.Background(), f.cfg, &next, f.target, "adopt-operation", "station", "org"); err == nil {
+		t.Fatal("tried to start a new Helm update while a pending revision still owns the release")
+	}
+	next.Info.Status = release.StatusFailed
 	cfg := f.kube.live["ConfigMap/vf/app-metadata"].(*corev1.ConfigMap)
 	cfg.Data["channel.yaml"] = "changed concurrently"
 	if _, _, _, err := h.recoveryProof(context.Background(), f.cfg, &next, f.target, "adopt-operation", "station", "org"); err == nil {
