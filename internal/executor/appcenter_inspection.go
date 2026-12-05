@@ -54,7 +54,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	}
 	bases := s.Targets
 	_, registeredBase := findBaseTarget(s.Targets, in.AppId, in.AppVersion)
-	if !registeredBase {
+	if !registeredBase && !(in.Action == "install" && in.SchemaVersion == 1 && s.Charts != nil) {
 		var err error
 		bases, err = s.protectedBases(ctx, &pb.AppRequest{AppId: in.AppId, AppVersion: in.AppVersion, InstallationId: in.InstallationId, StationId: in.StationId, OrganizationId: in.OrganizationId, Action: in.Action}, &pb.AppCenterGuard{SchemaVersion: in.SchemaVersion, TemplateDigest: in.TemplateDigest, RecoveryBaselineId: in.RecoveryBaselineId, RecoveryBaselineDigest: in.RecoveryBaselineDigest})
 		if err != nil {

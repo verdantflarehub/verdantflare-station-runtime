@@ -84,6 +84,9 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	if live.Spec.Replicas != nil {
 		desired = *live.Spec.Replicas
 	}
+	if desired == 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == 0 {
+		return Result{"succeeded", "completed", "", ""}, nil
+	}
 	if desired > 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == desired && live.Status.UpdatedReplicas == desired && live.Status.ReadyReplicas == desired && live.Status.AvailableReplicas == desired {
 		return Result{"succeeded", "completed", "", ""}, nil
 	}

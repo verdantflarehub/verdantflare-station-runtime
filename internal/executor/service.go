@@ -94,10 +94,12 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		}
 		bases = map[string]Target{in.AppId + "@" + in.AppVersion: stored}
 	} else if guard != nil {
-		var resolveErr error
-		bases, resolveErr = s.protectedBases(ctx, in, guard)
-		if resolveErr != nil {
-			return nil, status.Error(codes.FailedPrecondition, "Recovery base unavailable")
+		if _, registered := findBaseTarget(s.Targets, in.AppId, in.AppVersion); registered || !(in.Action == "install" && guard.SchemaVersion == 1 && s.Charts != nil) {
+			var resolveErr error
+			bases, resolveErr = s.protectedBases(ctx, in, guard)
+			if resolveErr != nil {
+				return nil, status.Error(codes.FailedPrecondition, "Recovery base unavailable")
+			}
 		}
 	}
 	target, targetExists = bases[in.AppId+"@"+in.AppVersion]

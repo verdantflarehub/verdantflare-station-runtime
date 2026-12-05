@@ -18,7 +18,11 @@ import (
 	"sync"
 	"time"
 
+	"helm.sh/helm/v3/pkg/action"
+	"helm.sh/helm/v3/pkg/chart/loader"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
 
@@ -90,10 +94,7 @@ func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Tar
 	}
 	s.mu.Unlock()
 
-	base, ok := findBaseTarget(baseTargets, appID, appVersion)
-	if !ok {
-		return Target{}, false
-	}
+	base, hasBase := findBaseTarget(baseTargets, appID, appVersion)
 
 	meta, err := s.fetchAndVerifyChart(ctx, appID, releaseDigest, templateDigest)
 	if err != nil {
@@ -105,21 +106,29 @@ func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Tar
 		return Target{}, false
 	}
 
-	out := cloneTarget(base)
-	out.AppID = appID
-	out.Version = appVersion
-	out.DiskBytes = 0
-	out.Models = nil
-	out.OCIChart = meta
-	copy(out.Hash[:], hashBytes)
+	var out Target
+	if hasBase {
+		out = cloneTarget(base)
+		out.AppID = appID
+		out.Version = appVersion
+		out.DiskBytes = 0
+		out.Models = nil
+		out.OCIChart = meta
+		copy(out.Hash[:], hashBytes)
 
-	chartTag := extractChartImageTag(meta.Values)
-	if chartTag != "" && out.Deployment != nil {
-		for i := range out.Deployment.Spec.Template.Spec.Containers {
-			c := &out.Deployment.Spec.Template.Spec.Containers[i]
-			if colon := strings.LastIndexByte(c.Image, ':'); colon > strings.LastIndexByte(c.Image, '/') {
-				c.Image = c.Image[:colon+1] + chartTag
+		chartTag := extractChartImageTag(meta.Values)
+		if chartTag != "" && out.Deployment != nil {
+			for i := range out.Deployment.Spec.Template.Spec.Containers {
+				c := &out.Deployment.Spec.Template.Spec.Containers[i]
+				if colon := strings.LastIndexByte(c.Image, ':'); colon > strings.LastIndexByte(c.Image, '/') {
+					c.Image = c.Image[:colon+1] + chartTag
+				}
 			}
+		}
+	} else {
+		out, err = buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
+		if err != nil {
+			return Target{}, false
 		}
 	}
 
@@ -131,6 +140,157 @@ func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Tar
 	s.mu.Unlock()
 
 	return out, true
+}
+
+func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte) (Target, error) {
+	if meta == nil || len(meta.Package) == 0 || meta.ChartName != appID || meta.AppVersion != appVersion {
+		return Target{}, errors.New("verified Chart metadata mismatch")
+	}
+	ns, _ := meta.Values["namespace"].(string)
+	ns = strings.TrimSpace(ns)
+	if !validName(ns) || ns == "default" || ns == "kube-system" || ns == "kube-public" || ns == "kube-node-lease" {
+		return Target{}, errors.New("Chart namespace is missing or disallowed")
+	}
+	controlled := map[string]bool{}
+	for _, t := range baseTargets {
+		if t.Deployment != nil && validName(t.Deployment.Namespace) && t.Deployment.Namespace != "default" {
+			controlled[t.Deployment.Namespace] = true
+		}
+	}
+	if len(controlled) > 0 && !controlled[ns] {
+		return Target{}, errors.New("Chart namespace is outside controlled namespaces")
+	}
+
+	ch, err := loader.LoadArchive(bytes.NewReader(meta.Package))
+	if err != nil {
+		return Target{}, err
+	}
+	if ch.Metadata == nil || ch.Metadata.Name != appID || ch.Metadata.Version != meta.ChartVersion {
+		return Target{}, errors.New("verified Chart identity changed")
+	}
+	const placeholderID = "00000000-0000-0000-0000-000000000000"
+	dryVals := map[string]interface{}{
+		"appId":      appID,
+		"appVersion": appVersion,
+		"namespace":  ns,
+		"station": map[string]interface{}{
+			"stationId":      placeholderID,
+			"organizationId": placeholderID,
+			"installationId": placeholderID,
+			"templateHash":   hex.EncodeToString(hashBytes),
+			"packageDigest":  meta.PackageDigest,
+		},
+	}
+	install := action.NewInstall(new(action.Configuration))
+	install.ClientOnly = true
+	install.DryRun = true
+	install.DisableHooks = true
+	install.ReleaseName = appID
+	install.Namespace = ns
+	rel, err := install.Run(ch, dryVals)
+	if err != nil {
+		return Target{}, err
+	}
+	if len(rel.Hooks) != 0 {
+		return Target{}, errors.New("Chart contains unsupported Helm hooks")
+	}
+
+	allowedKinds := map[string]bool{
+		"Deployment":            true,
+		"Service":               true,
+		"ConfigMap":             true,
+		"NetworkPolicy":         true,
+		"PersistentVolumeClaim": true,
+	}
+	var deploy *appsv1.Deployment
+	var services []*corev1.Service
+	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(rel.Manifest), 4096)
+	for {
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return Target{}, err
+		}
+		if len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var head struct {
+			Kind       string `json:"kind"`
+			APIVersion string `json:"apiVersion"`
+			Metadata   struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(raw, &head); err != nil {
+			return Target{}, err
+		}
+		if !allowedKinds[head.Kind] || !validName(head.Metadata.Name) {
+			return Target{}, fmt.Errorf("Chart contains unsupported resource %s/%s", head.Kind, head.Metadata.Name)
+		}
+		if head.Metadata.Namespace != "" && head.Metadata.Namespace != ns {
+			return Target{}, fmt.Errorf("Chart resource %s is outside namespace %s", head.Metadata.Name, ns)
+		}
+		switch head.Kind {
+		case "Deployment":
+			if head.APIVersion != "apps/v1" || deploy != nil {
+				return Target{}, errors.New("Chart must render exactly one apps/v1 Deployment")
+			}
+			var d appsv1.Deployment
+			if err := json.Unmarshal(raw, &d); err != nil {
+				return Target{}, err
+			}
+			if d.Namespace == "" {
+				d.Namespace = ns
+			}
+			if len(d.Spec.Template.Spec.Containers) == 0 {
+				return Target{}, errors.New("Chart Deployment has no containers")
+			}
+			for _, c := range append(append([]corev1.Container{}, d.Spec.Template.Spec.Containers...), d.Spec.Template.Spec.InitContainers...) {
+				if strings.TrimSpace(c.Name) == "" || !imagePattern.MatchString(c.Image) {
+					return Target{}, fmt.Errorf("Chart container %q has invalid image %q", c.Name, c.Image)
+				}
+			}
+			deploy = &d
+		case "Service":
+			if head.APIVersion != "v1" || len(services) >= 32 {
+				return Target{}, errors.New("Chart Service is invalid or exceeds limit")
+			}
+			var svc corev1.Service
+			if err := json.Unmarshal(raw, &svc); err != nil {
+				return Target{}, err
+			}
+			if svc.Namespace == "" {
+				svc.Namespace = ns
+			}
+			services = append(services, &svc)
+		}
+	}
+	if deploy == nil {
+		return Target{}, errors.New("Chart does not render a Deployment")
+	}
+	if err := checkPVCRetention(rel.Manifest); err != nil {
+		return Target{}, err
+	}
+
+	out := Target{
+		AppID:      appID,
+		Version:    appVersion,
+		Deployment: deploy,
+		Services:   services,
+		OCIChart:   meta,
+	}
+	copy(out.Hash[:], hashBytes)
+
+	// Re-verify through HelmLifecycle's dry-run renderer and post-renderer.
+	probe := cloneTarget(out)
+	probe.InstallationID = placeholderID
+	if _, err := renderChart(probe, chartValues(probe, placeholderID, placeholderID), "dry-run"); err != nil {
+		return Target{}, err
+	}
+	return out, nil
 }
 
 func findBaseTarget(baseTargets map[string]Target, appID, appVersion string) (Target, bool) {
