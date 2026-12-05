@@ -118,12 +118,7 @@ func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Tar
 
 		chartTag := extractChartImageTag(meta.Values)
 		if chartTag != "" && out.Deployment != nil {
-			for i := range out.Deployment.Spec.Template.Spec.Containers {
-				c := &out.Deployment.Spec.Template.Spec.Containers[i]
-				if colon := strings.LastIndexByte(c.Image, ':'); colon > strings.LastIndexByte(c.Image, '/') {
-					c.Image = c.Image[:colon+1] + chartTag
-				}
-			}
+			retagTargetImages(out.Deployment, chartTag)
 		}
 	} else {
 		out, err = buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
@@ -496,4 +491,29 @@ func parseChartArchive(rawTGZ []byte, appID, releaseDigest, packageDigest string
 		Values:         values,
 		Package:        append([]byte(nil), rawTGZ...),
 	}, nil
+}
+
+// retagTargetImages moves the application containers to the Chart image tag.
+// Init containers that reuse an application image (for example a
+// state-directory preparer) follow the same tag; any other init image keeps its
+// own fixed reference.
+func retagTargetImages(d *appsv1.Deployment, tag string) {
+	retag := func(image string) string {
+		if colon := strings.LastIndexByte(image, ':'); colon > strings.LastIndexByte(image, '/') {
+			return image[:colon+1] + tag
+		}
+		return image
+	}
+	appImages := map[string]bool{}
+	for i := range d.Spec.Template.Spec.Containers {
+		c := &d.Spec.Template.Spec.Containers[i]
+		appImages[c.Image] = true
+		c.Image = retag(c.Image)
+	}
+	for i := range d.Spec.Template.Spec.InitContainers {
+		c := &d.Spec.Template.Spec.InitContainers[i]
+		if appImages[c.Image] {
+			c.Image = retag(c.Image)
+		}
+	}
 }
