@@ -32,3 +32,5 @@ __pycache__/
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/.tmp
