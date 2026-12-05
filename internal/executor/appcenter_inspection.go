@@ -23,7 +23,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		!validName(in.AppId) || !versionPattern.MatchString(in.AppVersion) || len(in.AppVersion) > 64 || !appCenterDigest.MatchString(in.TemplateDigest) {
 		return nil, invalid
 	}
-	if in.SchemaVersion == 3 {
+	if in.SchemaVersion >= 3 {
 		if !validName(in.RecoveryBaselineId) || !appCenterDigest.MatchString(in.RecoveryBaselineDigest) {
 			return nil, invalid
 		}
@@ -39,31 +39,43 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	if in.StationId != s.StationID {
 		return nil, status.Error(codes.PermissionDenied, "Station mismatch")
 	}
-	switch in.Action {
-	case "install":
+	if in.Action == "install" && in.SchemaVersion == 1 {
 		if in.InstallationId != "" {
 			return nil, invalid
 		}
-	case "start", "stop", "restart", "delete", "upgrade":
+	} else {
 		id, err := uuid.Parse(in.InstallationId)
 		if err != nil || id.Version() != 7 || id.String() != in.InstallationId {
 			return nil, invalid
 		}
-	default:
-		return nil, status.Error(codes.FailedPrecondition, "Action has no protected execution support")
 	}
+
 	bases := s.Targets
 	_, registeredBase := findBaseTarget(s.Targets, in.AppId, in.AppVersion)
-	if !registeredBase && !(in.Action == "install" && in.SchemaVersion == 1 && s.Charts != nil) {
+	if in.SchemaVersion == 4 || (!registeredBase && !(in.Action == "install" && in.SchemaVersion == 1 && s.Charts != nil)) {
 		var err error
 		bases, err = s.protectedBases(ctx, &pb.AppRequest{AppId: in.AppId, AppVersion: in.AppVersion, InstallationId: in.InstallationId, StationId: in.StationId, OrganizationId: in.OrganizationId, Action: in.Action}, &pb.AppCenterGuard{SchemaVersion: in.SchemaVersion, TemplateDigest: in.TemplateDigest, RecoveryBaselineId: in.RecoveryBaselineId, RecoveryBaselineDigest: in.RecoveryBaselineDigest})
 		if err != nil {
 			return nil, status.Error(codes.FailedPrecondition, "Protected installation base unavailable")
 		}
 	}
+	manifest := ""
+	if in.SchemaVersion == 4 {
+		b, err := adoptionProof(in.RecoveryBaselineId, in.RecoveryBaselineDigest)
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, "Missing adoption proof")
+		}
+		if s.Pool == nil && b.Adoption.LeaseHolder != "" {
+			return nil, status.Error(codes.Unavailable, "Adoption lease observation unavailable")
+		}
+		if err := checkAdoptionGPU(ctx, s.Pool, in.StationId, &pb.AppCenterGuard{RecoveryBaselineId: in.RecoveryBaselineId, RecoveryBaselineDigest: in.RecoveryBaselineDigest}); err != nil {
+			return nil, err
+		}
+		manifest = b.Adoption.ManifestDigest
+	}
 	t, exists := bases[in.AppId+"@"+in.AppVersion]
 	if s.Charts != nil && (!exists || in.SchemaVersion >= 2 || !registeredBase || in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:])) {
-		if ociTarget, ok := s.Charts.Resolve(ctx, bases, in.AppId, in.AppVersion, "", in.TemplateDigest); ok {
+		if ociTarget, ok := s.Charts.resolve(ctx, bases, in.AppId, in.AppVersion, manifest, in.TemplateDigest, in.SchemaVersion == 4); ok {
 			t, exists = ociTarget, true
 		}
 	}
@@ -72,7 +84,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		t.DiskBytes > 0 || len(t.Models) > 0 || (in.SchemaVersion >= 2 && t.OCIChart == nil) {
 		return nil, status.Error(codes.FailedPrecondition, "Protected execution template or preparation support unavailable")
 	}
-	if in.Action == "start" || in.Action == "stop" || in.Action == "restart" || in.Action == "delete" || in.Action == "upgrade" {
+	if in.InstallationId != "" {
 		var err error
 		t, err = bindInstallation(t, &pb.AppRequest{InstallationId: in.InstallationId, StationId: in.StationId, OrganizationId: in.OrganizationId, AppId: in.AppId, AppVersion: in.AppVersion})
 		if err != nil {
@@ -80,6 +92,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		}
 	}
 	t.AppCenter, t.InstallationID = true, in.InstallationId
+	t.AdoptExisting = in.SchemaVersion == 4
 	t.RecoveryBaselineID, t.RecoveryBaselineDigest = in.RecoveryBaselineId, in.RecoveryBaselineDigest
 	inspector, ok := s.Driver.(AppCenterInspector)
 	if !ok {
@@ -99,14 +112,14 @@ func (k *Kubernetes) InspectAppCenter(ctx context.Context, t Target, action, sta
 	out := &pb.AppCenterObservation{SchemaVersion: 1, TemplateDigest: "sha256:" + hex.EncodeToString(t.Hash[:]), Namespace: t.Deployment.Namespace, WorkloadName: t.Deployment.Name}
 	live, err := k.Client.AppsV1().Deployments(out.Namespace).Get(ctx, out.WorkloadName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		if action != "install" {
+		if action != "install" || t.AdoptExisting {
 			return nil, status.Error(codes.FailedPrecondition, "Installed workload is missing")
 		}
 		out.State = "absent"
 	} else if err != nil {
 		return nil, status.Error(codes.Unavailable, "Workload observation unavailable")
 	} else {
-		if action == "install" {
+		if action == "install" && !t.AdoptExisting {
 			return nil, status.Error(codes.FailedPrecondition, "Install requires an absent workload")
 		}
 		id, e := uuid.Parse(string(live.UID))
@@ -118,6 +131,11 @@ func (k *Kubernetes) InspectAppCenter(ctx context.Context, t Target, action, sta
 		isRunning := live.Spec.Replicas != nil && *live.Spec.Replicas > 0 &&
 			live.Status.ObservedGeneration >= live.Generation && live.Status.AvailableReplicas > 0
 		switch action {
+		case "install":
+			if !isStopped {
+				return nil, status.Error(codes.FailedPrecondition, "Adoption requires an observed stopped workload")
+			}
+			out.State = "stopped"
 		case "start":
 			if !isStopped {
 				return nil, status.Error(codes.FailedPrecondition, "Start requires an observed stopped workload")

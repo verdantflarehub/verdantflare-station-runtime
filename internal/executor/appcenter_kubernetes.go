@@ -138,8 +138,13 @@ func (k *Kubernetes) CheckAppCenter(ctx context.Context, t Target, action, opera
 		recovery, ok := k.Charts.(interface {
 			CheckRecovery(context.Context, Target, string, string, string) error
 		})
-		if !ok || action != "upgrade" {
+		if !ok || (action != "upgrade" && !(action == "install" && t.AdoptExisting)) {
 			return conflict
+		}
+		if t.AdoptExisting {
+			if err := k.checkAdoptionPods(ctx, t); err != nil {
+				return err
+			}
 		}
 		if err := recovery.CheckRecovery(ctx, t, operation, station, org); err != nil {
 			return status.Error(codes.FailedPrecondition, err.Error())
@@ -166,6 +171,26 @@ func (k *Kubernetes) CheckAppCenter(ctx context.Context, t Target, action, opera
 		}
 		if (first && action == "install") || (first && action == "delete" && live.DeletionTimestamp != nil) || !appCenterServiceMatches(t, wanted, live, action, operation, station, org) {
 			return conflict
+		}
+	}
+	return nil
+}
+
+func (k *Kubernetes) checkAdoptionPods(ctx context.Context, t Target) error {
+	selector, err := metav1.LabelSelectorAsSelector(t.Deployment.Spec.Selector)
+	if err != nil || selector.Empty() {
+		return status.Error(codes.FailedPrecondition, "Adoption workload selector unavailable")
+	}
+	pods, err := k.Client.CoreV1().Pods(t.Deployment.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String(), Limit: 100})
+	if err != nil {
+		return status.Error(codes.Unavailable, "Adoption Pod observation unavailable")
+	}
+	if pods.Continue != "" {
+		return status.Error(codes.FailedPrecondition, "Adoption Pod inventory exceeds limit")
+	}
+	for _, pod := range pods.Items {
+		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+			return status.Error(codes.Aborted, "Adoption workload still has active Pods")
 		}
 	}
 	return nil

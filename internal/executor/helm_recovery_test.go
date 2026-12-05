@@ -290,12 +290,12 @@ func TestRecoveryRejectsTargetPolicyAndSelectorExpansion(t *testing.T) {
 	live := old.DeepCopy()
 	target := old.DeepCopy()
 	target.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{}}
-	if same, err := recoveryTargetUnchanged(old, target, live, "NetworkPolicy", "1.0.1"); err != nil || same {
+	if same, err := recoveryTargetUnchanged(old, target, live, "NetworkPolicy", "1.0.1", false); err != nil || same {
 		t.Fatal("target opens egress", same, err)
 	}
 	target = old.DeepCopy()
 	target.Spec.PodSelector.MatchLabels["app"] = "another"
-	if same, err := recoveryTargetUnchanged(old, target, live, "NetworkPolicy", "1.0.1"); err != nil || same {
+	if same, err := recoveryTargetUnchanged(old, target, live, "NetworkPolicy", "1.0.1", false); err != nil || same {
 		t.Fatal("target changes selector", same, err)
 	}
 }

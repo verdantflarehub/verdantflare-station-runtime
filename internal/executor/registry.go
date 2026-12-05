@@ -19,6 +19,7 @@ import (
 )
 
 type Target struct {
+	AdoptExisting          bool
 	RecoveryBaselineID     string
 	RecoveryBaselineDigest string
 	RetainedFalService     *corev1.Service

@@ -77,6 +77,10 @@ func containsString(list []string, target string) bool {
 }
 
 func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Target, appID, appVersion, releaseDigest, templateDigest string) (Target, bool) {
+	return s.resolve(ctx, baseTargets, appID, appVersion, releaseDigest, templateDigest, false)
+}
+
+func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Target, appID, appVersion, releaseDigest, templateDigest string, fresh bool) (Target, bool) {
 	if s == nil || !validName(appID) || !versionPattern.MatchString(appVersion) || !appCenterDigest.MatchString(templateDigest) {
 		return Target{}, false
 	}
@@ -86,7 +90,7 @@ func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Tar
 
 	cacheKey := appID + "@" + appVersion + "@" + templateDigest
 	s.mu.Lock()
-	if s.cache != nil {
+	if !fresh && s.cache != nil {
 		if cached, ok := s.cache[cacheKey]; ok {
 			s.mu.Unlock()
 			return cloneTarget(cached), true
@@ -127,6 +131,9 @@ func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Tar
 		}
 	}
 
+	if fresh {
+		return out, true
+	}
 	s.mu.Lock()
 	if s.cache == nil {
 		s.cache = map[string]Target{}

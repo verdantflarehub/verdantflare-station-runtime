@@ -88,7 +88,7 @@ func recoveryTyped(kind string) runtime.Object {
 
 // Compare the actual three-way update, not a subset of target fields. This also
 // catches removed old fields, new resources and expansions of network access.
-func recoveryTargetUnchanged(old, target, live runtime.Object, kind, version string) (bool, error) {
+func recoveryTargetUnchanged(old, target, live runtime.Object, kind, version string, adoption bool) (bool, error) {
 	typed := recoveryTyped(kind)
 	if typed == nil {
 		return false, errors.New("unsupported recovery resource")
@@ -126,7 +126,7 @@ func recoveryTargetUnchanged(old, target, live runtime.Object, kind, version str
 			delete(out, "annotations")
 		}
 		labels, _ := out["labels"].(map[string]interface{})
-		if labels["app.kubernetes.io/version"] == version {
+		if !adoption && labels["app.kubernetes.io/version"] == version {
 			delete(labels, "app.kubernetes.io/version")
 		}
 		if len(labels) == 0 {
@@ -139,7 +139,7 @@ func recoveryTargetUnchanged(old, target, live runtime.Object, kind, version str
 	cm, _ := current["metadata"].(map[string]interface{})
 	dl, _ := dm["labels"].(map[string]interface{})
 	cl, _ := cm["labels"].(map[string]interface{})
-	if dl["app.kubernetes.io/version"] == version {
+	if !adoption && dl["app.kubernetes.io/version"] == version {
 		delete(cl, "app.kubernetes.io/version")
 	}
 	if !reflect.DeepEqual(metaProjection(desired), metaProjection(current)) {
@@ -147,7 +147,13 @@ func recoveryTargetUnchanged(old, target, live runtime.Object, kind, version str
 	}
 	if kind == "Deployment" {
 		var want, have appsv1.Deployment
-		if json.Unmarshal(updated, &want) != nil || json.Unmarshal(marshal(live), &have) != nil || !upgradeImagesAllowed(&have, &want) {
+		if json.Unmarshal(updated, &want) != nil || json.Unmarshal(marshal(live), &have) != nil {
+			return false, nil
+		}
+		if adoption {
+			return reflect.DeepEqual(want.Spec, have.Spec), nil
+		}
+		if !upgradeImagesAllowed(&have, &want) {
 			return false, nil
 		}
 		normalize := func(d *appsv1.Deployment, base *appsv1.Deployment) {
@@ -251,15 +257,55 @@ func (h *HelmLifecycle) recoveryProof(ctx context.Context, cfg *action.Configura
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	if recoveryAlreadyCompleted(cfg, current, t, operation, station, org) {
-		return true, nil, nil, nil
+	var b recoverybaseline.Baseline
+	var failedAttempt *release.Release
+	if t.AdoptExisting {
+		var err error
+		b, err = adoptionProof(t.RecoveryBaselineID, t.RecoveryBaselineDigest)
+		if err != nil {
+			return fail(err)
+		}
+		if !recoveryIdentityMatches(b, t, station, org) || b.Adoption.ManifestDigest != t.OCIChart.ManifestDigest {
+			return fail(errors.New("adoption target identity changed"))
+		}
+		if recoveryAlreadyCompleted(cfg, current, t, operation, station, org) {
+			if err := checkAdoptedResources(cfg, current, b, t, operation, station, org); err != nil {
+				return fail(err)
+			}
+			return true, nil, nil, nil
+		}
+		if adoptionFailedAttempt(current, b, t, operation, station, org) {
+			failedAttempt = current
+			current, err = cfg.Releases.Get(b.AppID, b.HelmRevision)
+			if err != nil {
+				return fail(errors.New("adoption original release unavailable for retry"))
+			}
+		}
+
+	} else {
+		if recoveryAlreadyCompleted(cfg, current, t, operation, station, org) {
+			return true, nil, nil, nil
+		}
+		var err error
+		b, err = recoverybaseline.Find(os.Getenv(recoverybaseline.Env), t.RecoveryBaselineID, t.RecoveryBaselineDigest, time.Now())
+		if err != nil {
+			return fail(err)
+		}
+		if b.Adoption != nil {
+			return fail(errors.New("adoption requires a protected adoption command"))
+		}
 	}
-	b, err := recoverybaseline.Find(os.Getenv(recoverybaseline.Env), t.RecoveryBaselineID, t.RecoveryBaselineDigest, time.Now())
-	if err != nil {
-		return fail(err)
-	}
-	if !recoveryIdentityMatches(b, t, station, org) || requireDeployedRelease(current, b.Namespace) != nil || current.Version != b.HelmRevision || current.Manifest == "" || recoverybaseline.BytesHash([]byte(current.Manifest)) != b.ManifestDigest || recoverybaseline.Hash(current.Config) != b.ConfigDigest || !releaseBoundToInstallation(current, t, station, org) {
+	if !recoveryIdentityMatches(b, t, station, org) || requireDeployedRelease(current, b.Namespace) != nil ||
+		current.Version != b.HelmRevision || current.Manifest == "" ||
+		recoverybaseline.BytesHash([]byte(current.Manifest)) != b.ManifestDigest || recoverybaseline.Hash(current.Config) != b.ConfigDigest {
 		return fail(errors.New("recovery release snapshot changed"))
+	}
+	if t.AdoptExisting {
+		if !legacyReleaseUnbound(current, t.AppID) {
+			return fail(errors.New("adoption requires an unbound legacy release"))
+		}
+	} else if !releaseBoundToInstallation(current, t, station, org) {
+		return fail(errors.New("recovery release installation changed"))
 	}
 	vals := chartValues(t, station, org)
 	bound := vals["station"].(map[string]interface{})
@@ -272,6 +318,12 @@ func (h *HelmLifecycle) recoveryProof(ctx context.Context, cfg *action.Configura
 	// choose new defaults or silently drop a custom PVC/network configuration.
 	if err := preserveBoundRecoverySiteValues(current, vals); err != nil {
 		return fail(err)
+	}
+	if t.AdoptExisting {
+		vals["replicas"] = 0
+	}
+	if failedAttempt != nil && recoverybaseline.Hash(failedAttempt.Config) != recoverybaseline.Hash(vals) {
+		return fail(errors.New("failed adoption attempt changed fixed values"))
 	}
 	manifest, err := renderChart(t, vals, operation)
 	if err != nil {
@@ -322,8 +374,13 @@ func (h *HelmLifecycle) recoveryProof(ctx context.Context, cfg *action.Configura
 			return fail(err)
 		}
 		annotations := accessor.GetAnnotations()
-		if string(accessor.GetUID()) != evidence.UID || digest != evidence.Digest || accessor.GetDeletionTimestamp() != nil || annotations["meta.helm.sh/release-name"] != t.AppID || annotations["meta.helm.sh/release-namespace"] != b.Namespace || accessor.GetLabels()["app.kubernetes.io/managed-by"] != "Helm" {
+		alreadyAdopted := t.AdoptExisting && failedAttempt != nil &&
+			adoptionResourceUnchanged(live, evidence, accessor, key, b, t, operation, station, org)
+		if string(accessor.GetUID()) != evidence.UID || (digest != evidence.Digest && !alreadyAdopted) || accessor.GetDeletionTimestamp() != nil || annotations["meta.helm.sh/release-name"] != t.AppID || annotations["meta.helm.sh/release-namespace"] != b.Namespace || accessor.GetLabels()["app.kubernetes.io/managed-by"] != "Helm" {
 			return fail(errors.New("recovery live resource snapshot changed"))
+		}
+		if t.AdoptExisting && ((hasStationOwnership(annotations) && !alreadyAdopted) || info.Mapping.GroupVersionKind.Kind == "PersistentVolumeClaim") {
+			return fail(errors.New("adoption resource already owned or chart-managed claim"))
 		}
 		for key, expected := range map[string]string{ownerKey: station, orgKey: org, installationKey: t.InstallationID, appKey: t.AppID} {
 			if value := annotations[key]; value != "" && value != expected {
@@ -334,12 +391,23 @@ func (h *HelmLifecycle) recoveryProof(ctx context.Context, cfg *action.Configura
 			return fail(errors.New("bounded repair supports one controller Deployment"))
 		}
 		if info.Mapping.GroupVersionKind.Kind == "Deployment" && info.Name == b.WorkloadName {
-			if string(accessor.GetUID()) != b.WorkloadUID || annotations[ownerKey] != station || annotations[orgKey] != org || annotations[installationKey] != t.InstallationID || annotations[appKey] != t.AppID || annotations[hashKey] != b.TemplateHash {
+			if string(accessor.GetUID()) != b.WorkloadUID || annotations[appKey] != t.AppID {
+				return fail(errors.New("recovery workload identity changed"))
+			}
+			if t.AdoptExisting {
+				deployment, err := observedAdoptionDeployment(live)
+				if err != nil {
+					return fail(err)
+				}
+				if err := checkAdoptionClaims(cfg, b, deployment); err != nil {
+					return fail(err)
+				}
+			} else if annotations[ownerKey] != station || annotations[orgKey] != org || annotations[installationKey] != t.InstallationID || annotations[hashKey] != b.TemplateHash {
 				return fail(errors.New("recovery installation ownership changed"))
 			}
 			main = true
 		}
-		unchanged, err := recoveryTargetUnchanged(old, target, live, info.Mapping.GroupVersionKind.Kind, t.Version)
+		unchanged, err := recoveryTargetUnchanged(old, target, live, info.Mapping.GroupVersionKind.Kind, t.Version, t.AdoptExisting)
 		if err != nil {
 			return fail(err)
 		}
@@ -374,7 +442,7 @@ func (h *HelmLifecycle) ensureRecovery(ctx context.Context, cfg *action.Configur
 	// Kubernetes patch preconditions bind every changed resource to the exact
 	// resourceVersion observed above; concurrent edits fail rather than overwrite.
 	guarded := new(action.Configuration)
-	if err := guarded.Init(recoveryRESTGetter{RESTClientGetter: h.Getter, versions: recoveryResourcePaths(rvs)}, t.Deployment.Namespace, "secret", func(string, ...interface{}) {}); err != nil {
+	if err := guarded.Init(recoveryRESTGetter{RESTClientGetter: h.Getter, versions: recoveryResourcePaths(rvs), adoption: t.AdoptExisting, namespace: t.Deployment.Namespace, appID: t.AppID}, t.Deployment.Namespace, "secret", func(string, ...interface{}) {}); err != nil {
 		return false, err
 	}
 	upgrade := action.NewUpgrade(guarded)
@@ -389,7 +457,9 @@ func (h *HelmLifecycle) ensureRecovery(ctx context.Context, cfg *action.Configur
 // precondition into the actual wire patch, not merely the rendered manifest.
 type recoveryRESTGetter struct {
 	genericclioptions.RESTClientGetter
-	versions map[string]string
+	versions         map[string]string
+	adoption         bool
+	namespace, appID string
 }
 
 func (g recoveryRESTGetter) ToRESTConfig() (*rest.Config, error) {
@@ -403,18 +473,28 @@ func (g recoveryRESTGetter) ToRESTConfig() (*rest.Config, error) {
 		if previous != nil {
 			inner = previous(inner)
 		}
-		return recoveryPatchTransport{inner: inner, versions: g.versions}
+		return recoveryPatchTransport{inner: inner, versions: g.versions, adoption: g.adoption, namespace: g.namespace, appID: g.appID}
 	}
 	return config, nil
 }
 
 type recoveryPatchTransport struct {
-	inner    http.RoundTripper
-	versions map[string]string
+	inner            http.RoundTripper
+	versions         map[string]string
+	adoption         bool
+	namespace, appID string
 }
 
 func (t recoveryPatchTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	version, controlled := t.versions[request.URL.Path]
+	if t.adoption && request.Method != http.MethodGet && request.Method != http.MethodHead {
+		secrets := "/api/v1/namespaces/" + t.namespace + "/secrets"
+		storageWrite := (request.Method == http.MethodPost && request.URL.Path == secrets) ||
+			(request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, secrets+"/sh.helm.release.v1."+t.appID+".v"))
+		if !(controlled && request.Method == http.MethodPatch) && !storageWrite {
+			return nil, errors.New("adoption cannot mutate resources outside the bound release")
+		}
+	}
 	for path := range t.versions {
 		collection := path[:strings.LastIndex(path, "/")]
 		if request.URL.Path == collection && request.Method == http.MethodPost {
@@ -440,6 +520,22 @@ func (t recoveryPatchTransport) RoundTrip(request *http.Request) (*http.Response
 		return nil, errors.New("invalid recovery patch")
 	}
 	metadata, _ := patch["metadata"].(map[string]interface{})
+	if t.adoption {
+		if len(patch) != 1 || metadata == nil {
+			return nil, errors.New("adoption can only patch resource metadata")
+		}
+		for key := range metadata {
+			if key != "annotations" && key != "resourceVersion" {
+				return nil, errors.New("adoption metadata contains an unapproved field")
+			}
+		}
+		annotations, _ := metadata["annotations"].(map[string]interface{})
+		for key := range annotations {
+			if key != appKey && key != ownerKey && key != orgKey && key != installationKey && key != hashKey && key != appCenterOperationKey {
+				return nil, errors.New("adoption patch contains an unapproved annotation")
+			}
+		}
+	}
 	if metadata == nil {
 		metadata = map[string]interface{}{}
 	}

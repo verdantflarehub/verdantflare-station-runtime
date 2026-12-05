@@ -17,7 +17,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
 	live, err := deployments.Get(ctx, t.Deployment.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		if action != "install" {
+		if action != "install" || t.AdoptExisting {
 			return failed("NOT_FOUND", "Application workload is absent"), nil
 		}
 		live = nil
@@ -28,7 +28,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		if t.RecoveryBaselineID == "" && !appCenterWorkloadMatches(t, live, action, operation, station, org) {
 			return failed("CONFLICT", "Protected workload identity or ownership changed"), nil
 		}
-		if action == "install" && !sameImages(live, t.Deployment) {
+		if action == "install" && !t.AdoptExisting && !sameImages(live, t.Deployment) {
 			return failed("CONFLICT", "Existing workload differs from the fixed Chart target"), nil
 		}
 	}
@@ -42,6 +42,11 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	changed, err := k.Charts.Ensure(ctx, t, action, creationOperation, station, org)
 	if err != nil {
 		if ctx.Err() != nil {
+			return Result{}, err
+		}
+		if t.AdoptExisting {
+			// The next protected check can resume one Helm-recorded failure of
+			// this operation, or reject changed ownership and resource identity.
 			return Result{}, err
 		}
 		if result, ok := channelActivityResult(err); ok {

@@ -35,39 +35,49 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 		return invalid
 	}
 	c, g := in.Command, in.Guard
+	if (c.Action == "adopt" || c.Action == "rollback") && g.SchemaVersion == 1 {
+		return status.Error(codes.FailedPrecondition, "Action has no protected execution support")
+	}
 	id, err := uuid.Parse(c.InstallationId)
 	if err != nil || id.Version() != 7 || id.String() != c.InstallationId || !appCenterProtocolSupported(g.SchemaVersion, c.Action) ||
 		!appCenterDigest.MatchString(g.ReleaseDigest) || !appCenterDigest.MatchString(g.TemplateDigest) || !appCenterDigest.MatchString(g.PolicyRevision) ||
 		c.ExpectedWorkloadUid != "" || c.PreinstalledRelease != nil {
 		return invalid
 	}
-	if g.SchemaVersion == 3 {
+	if g.SchemaVersion >= 3 {
 		if !validName(g.RecoveryBaselineId) || !appCenterDigest.MatchString(g.RecoveryBaselineDigest) {
 			return invalid
 		}
 	} else if g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
 		return invalid
 	}
-	switch c.Action {
-	case "install":
+	if c.Action == "install" && g.SchemaVersion == 1 {
 		if g.WorkloadUid != "" {
 			return invalid
 		}
-	case "start", "stop", "restart", "delete", "upgrade":
+	} else {
 		uid, err := uuid.Parse(g.WorkloadUid)
 		if err != nil || uid == uuid.Nil || uid.String() != g.WorkloadUid {
 			return invalid
 		}
-	default:
-		return status.Error(codes.FailedPrecondition, "Action has no protected execution support")
 	}
+
 	return nil
 }
 
 // Version 2 fences same-version recovery against rollback to an executor that
 // predates the live-image version floor. Other commands retain protocol 1.
 func appCenterProtocolSupported(version uint32, action string) bool {
-	return version == 1 || (version == 2 || version == 3) && action == "upgrade"
+	switch version {
+	case 1:
+		return action == "install" || action == "upgrade" || action == "start" || action == "stop" || action == "restart" || action == "delete"
+	case 2, 3:
+		return action == "upgrade"
+	case 4:
+		return action == "install"
+	default:
+		return false
+	}
 }
 
 func appCenterOperationHash(in *pb.AppCenterRequest) [32]byte {
@@ -86,6 +96,7 @@ func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) 
 	}
 	// Ownership is mandatory even for templates without injected environment.
 	t.AppCenter, t.InstallationID, t.ExpectedUID = true, in.InstallationId, guard.WorkloadUid
+	t.AdoptExisting = guard.SchemaVersion == 4
 	t.RecoveryBaselineID, t.RecoveryBaselineDigest = guard.RecoveryBaselineId, guard.RecoveryBaselineDigest
 	return t, nil
 }

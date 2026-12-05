@@ -115,7 +115,7 @@ func mark(meta *metav1.ObjectMeta, t Target, station, org string) {
 func (k *Kubernetes) Step(ctx context.Context, t Target, action, operation, station, org string) (Result, error) {
 	if t.AppCenter {
 		if err := k.CheckAppCenter(ctx, t, action, operation, station, org, false); err != nil {
-			if status.Code(err) == codes.Unavailable {
+			if status.Code(err) == codes.Unavailable || (t.AdoptExisting && status.Code(err) == codes.Aborted) {
 				return Result{}, err
 			}
 			return failed("CONFLICT", "Protected workload identity or ownership changed"), nil

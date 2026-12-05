@@ -106,6 +106,36 @@ func (s *Service) recoveryBases(ctx context.Context, app, version, installation,
 // A completed repair remains usable after restart, without adding a legacy
 // registry entry. Only protected requests can discover these installations.
 func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *pb.AppCenterGuard) (map[string]Target, error) {
+	if guard.SchemaVersion == 4 {
+		b, err := adoptionProof(guard.RecoveryBaselineId, guard.RecoveryBaselineDigest)
+		if err != nil {
+			return nil, err
+		}
+		if b.AppID != in.AppId || b.TargetVersion != in.AppVersion || b.InstallationID != in.InstallationId ||
+			b.StationID != in.StationId || b.OrganizationID != in.OrganizationId ||
+			b.TargetPackageDigest != guard.TemplateDigest || (guard.WorkloadUid != "" && b.WorkloadUID != guard.WorkloadUid) {
+			return nil, errors.New("adoption baseline does not match the command")
+		}
+		driver, ok := s.Driver.(*Kubernetes)
+		if !ok || driver.Client == nil {
+			return nil, errors.New("adoption observation unavailable")
+		}
+		live, err := driver.Client.AppsV1().Deployments(b.Namespace).Get(ctx, b.WorkloadName, metav1.GetOptions{})
+		if err != nil || string(live.UID) != b.WorkloadUID || live.DeletionTimestamp != nil {
+			return nil, errors.New("adoption workload identity changed")
+		}
+		base := Target{AppID: b.AppID, Version: b.TargetVersion, Deployment: live}
+		for key := range b.Resources {
+			parts := strings.Split(key, "/")
+			if len(parts) == 3 && parts[0] == "Service" {
+				if parts[1] != b.Namespace {
+					return nil, errors.New("adoption Service outside bound namespace")
+				}
+				base.Services = append(base.Services, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: parts[1], Name: parts[2]}})
+			}
+		}
+		return map[string]Target{b.AppID + "@" + b.TargetVersion: base}, nil
+	}
 	if _, ok := findBaseTarget(s.Targets, in.AppId, in.AppVersion); ok {
 		return s.Targets, nil
 	}

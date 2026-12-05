@@ -27,7 +27,7 @@ func TestRecoveryProtocolFencesExecutionAndInspection(t *testing.T) {
 	}
 	for _, action := range []string{"install", "start", "stop", "restart", "delete", "upgrade"} {
 		for _, version := range []uint32{0, 1, 2, 3, 4} {
-			want := version == 1 || (version == 2 || version == 3) && action == "upgrade"
+			want := version == 1 || (version == 2 || version == 3) && action == "upgrade" || (version == 4 && action == "install")
 			if appCenterProtocolSupported(version, action) != want {
 				t.Fatal("unexpected recovery protocol support", version, action)
 			}

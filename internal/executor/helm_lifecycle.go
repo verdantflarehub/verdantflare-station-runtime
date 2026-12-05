@@ -260,7 +260,7 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	}
 	current, err := cfg.Releases.Last(t.AppID)
 	if errors.Is(err, driver.ErrReleaseNotFound) {
-		if actionName != "install" {
+		if actionName != "install" || t.AdoptExisting {
 			return false, errors.New("Helm release is absent during upgrade")
 		}
 		if _, err := renderChart(t, vals, operation); err != nil {
@@ -278,7 +278,7 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		return false, err
 	}
 	if t.RecoveryBaselineID != "" {
-		if actionName != "upgrade" {
+		if actionName != "upgrade" && !(actionName == "install" && t.AdoptExisting) {
 			return false, errors.New("recovery supports only OCI upgrade")
 		}
 		return h.ensureRecovery(ctx, cfg, current, t, operation, station, org)
