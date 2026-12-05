@@ -57,7 +57,7 @@ func TestImageUpgradeStepWaitsAndReleasesOnlyAfterTargetReady(t *testing.T) {
 		Deployment: &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "image-mcp-server", UID: "existing-workload", Generation: 3},
 			Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "api", Image: "example/image:v0.2.83", Env: []corev1.EnvVar{{Name: "IMAGE_UPGRADE_DRAIN_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "image-upgrade-drain-auth"}, Key: "token"}}}}, VolumeMounts: []corev1.VolumeMount{{Name: "tasks", MountPath: "/data/projects"}}}},
+				Containers: []corev1.Container{{Name: "api", Image: "example/image:v0.2.83", Env: []corev1.EnvVar{{Name: "IMAGE_UPGRADE_ADMISSION_PROTOCOL", Value: "2"}, {Name: "IMAGE_UPGRADE_DRAIN_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "image-upgrade-drain-auth"}, Key: "token"}}}}, VolumeMounts: []corev1.VolumeMount{{Name: "tasks", MountPath: "/data/projects"}}}},
 				Volumes:    []corev1.Volume{{Name: "tasks", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "tasks"}}}},
 			}}},
 		}}
@@ -115,11 +115,11 @@ func TestImageUpgradeAdmissionDecisions(t *testing.T) {
 				if r.URL.String() != "http://image-mcp-server.station-app.svc.cluster.local:8000/internal/upgrade-drain" || r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer "+token {
 					t.Fatal("incorrect Image drain request")
 				}
-				var body map[string]string
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["operation_id"] != operation || body["action"] != tc.action {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["schema_version"] != float64(2) || body["operation_id"] != operation || body["action"] != tc.action {
 					t.Fatalf("incorrect request binding: %v", err)
 				}
-				data, _ := json.Marshal(map[string]any{"schema_version": 1, "operation_id": operation, "phase": tc.phase, "queued": tc.queued, "running": tc.running})
+				data, _ := json.Marshal(map[string]any{"schema_version": 2, "operation_id": operation, "phase": tc.phase, "queued": tc.queued, "running": tc.running})
 				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 			}}
 			if err := imageUpgradeAdmission(context.Background(), "station-app", operation, tc.action, probe); !errors.Is(err, tc.want) {
@@ -142,6 +142,7 @@ spec:
         - name: api
           env:
             - {name: IMAGE_ARTIFACT_ROOT, value: /data/projects/image}
+            - {name: IMAGE_UPGRADE_ADMISSION_PROTOCOL, value: "2"}
             - name: IMAGE_UPGRADE_DRAIN_TOKEN
               valueFrom:
                 secretKeyRef: {name: image-upgrade-drain-auth, key: token}

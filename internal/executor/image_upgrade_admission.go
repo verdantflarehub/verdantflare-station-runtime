@@ -23,6 +23,7 @@ import (
 )
 
 const imageUpgradeDrainTokenEnv = "STATION_IMAGE_UPGRADE_DRAIN_TOKEN"
+const imageUpgradeAdmissionProtocol = 2
 
 var (
 	errImageUpgradeDraining       = errors.New("image tasks are draining")
@@ -38,7 +39,7 @@ func imageUpgradeAdmission(ctx context.Context, namespace, operation, action str
 	if !validManagementToken(token) {
 		return fmt.Errorf("%w: Image upgrade token is not configured", errOCIActivityUnavailable)
 	}
-	payload, _ := json.Marshal(map[string]string{"operation_id": operation, "action": action})
+	payload, _ := json.Marshal(map[string]any{"schema_version": imageUpgradeAdmissionProtocol, "operation_id": operation, "action": action})
 	endpoint := "http://image-mcp-server." + namespace + ".svc.cluster.local:8000/internal/upgrade-drain"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -70,8 +71,11 @@ func imageUpgradeAdmission(ctx context.Context, namespace, operation, action str
 		Queued    *int   `json:"queued"`
 		Running   *int   `json:"running"`
 	}
-	if err != nil || json.Unmarshal(checked, &state) != nil || state.Schema != 1 || state.Operation != operation {
+	if err != nil || json.Unmarshal(checked, &state) != nil || state.Operation != operation {
 		return fmt.Errorf("%w: invalid Image upgrade admission response", errImageUpgradeAdmissionRetry)
+	}
+	if state.Schema != imageUpgradeAdmissionProtocol {
+		return fmt.Errorf("%w: unsupported Image upgrade admission protocol %d", errOCIActivityUnavailable, state.Schema)
 	}
 	if action == "release" && state.Phase == "open" {
 		return nil
@@ -104,6 +108,9 @@ type imageUpgradeBinding struct {
 }
 
 func (k *Kubernetes) imageUpgradeBinding(ctx context.Context, d *appsv1.Deployment, operation string) (*imageUpgradeBinding, error) {
+	if d.Spec.Replicas != nil && *d.Spec.Replicas != 1 {
+		return nil, errors.New("Image task admission requires exactly one replica")
+	}
 	store, err := imageTaskStore(d, true)
 	if err != nil {
 		return nil, err
@@ -168,7 +175,7 @@ func imageTaskStore(d *appsv1.Deployment, requireCredential bool) (imageTaskStor
 			continue
 		}
 		root, configured := "/data/projects", false
-		var foundRoot, foundCredential bool
+		var foundRoot, foundCredential, protocolReady bool
 		for _, e := range c.Env {
 			switch e.Name {
 			case "IMAGE_ARTIFACT_ROOT":
@@ -183,15 +190,21 @@ func imageTaskStore(d *appsv1.Deployment, requireCredential bool) (imageTaskStor
 				foundCredential = true
 				ref := e.ValueFrom.SecretKeyRef
 				configured = ref.Name == "image-upgrade-drain-auth" && ref.Key == "token"
+			case "IMAGE_UPGRADE_ADMISSION_PROTOCOL":
+				if protocolReady || e.ValueFrom != nil || e.Value != "2" {
+					return imageTaskStoreBinding{}, invalid
+				}
+				protocolReady = true
 			}
 		}
-		if requireCredential && !configured {
+		if requireCredential && (!configured || !protocolReady) {
 			return imageTaskStoreBinding{}, invalid
 		}
 		var mount *corev1.VolumeMount
 		for i := range c.VolumeMounts {
 			m := &c.VolumeMounts[i]
-			if mounted := path.Clean(m.MountPath); mounted == path.Join(root, "tasks.db") || mounted == path.Join(root, "tasks.db-wal") || mounted == path.Join(root, "tasks.db-shm") {
+			if mounted := path.Clean(m.MountPath); mounted == path.Join(root, "tasks.db") || mounted == path.Join(root, "tasks.db-wal") ||
+				mounted == path.Join(root, "tasks.db-shm") || mounted == path.Join(root, "image-execution.lock") {
 				return imageTaskStoreBinding{}, invalid
 			}
 			if root == m.MountPath || strings.HasPrefix(root, strings.TrimSuffix(m.MountPath, "/")+"/") {
@@ -275,8 +288,8 @@ func checkImageUpgradeTaskStore(t Target, previous, next string) error {
 	if err != nil {
 		return err
 	}
-	if target.Spec.Replicas != nil && *target.Spec.Replicas < 1 {
-		return errors.New("Image upgrade requires a running drain-capable target")
+	if target.Spec.Replicas != nil && *target.Spec.Replicas != 1 {
+		return errors.New("Image task admission requires exactly one target replica")
 	}
 	prior, err := imageTaskStore(old, false)
 	if err != nil {
