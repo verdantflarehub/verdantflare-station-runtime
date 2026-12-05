@@ -117,9 +117,17 @@ func TestOCIChartSourceResolveAndRender(t *testing.T) {
 		cache:        map[string]Target{},
 	}
 
+	inspection, ok := source.Resolve(context.Background(), baseTargets, "comfyui", "0.1.15", "", pkgDigest)
+	if !ok || inspection.OCIChart.ManifestDigest != "" {
+		t.Fatal("inspection must be able to resolve only the Chart package")
+	}
+	if _, ok := source.Resolve(context.Background(), baseTargets, "comfyui", "0.1.15", "sha256:"+strings.Repeat("0", 64), pkgDigest); ok {
+		t.Fatal("inspection cache must not satisfy a different manifest digest")
+	}
+
 	resolved, ok := source.Resolve(context.Background(), baseTargets, "comfyui", "0.1.15", manDigest, pkgDigest)
-	if !ok {
-		t.Fatal("expected OCI chart target to resolve via fallback registry URL")
+	if !ok || resolved.OCIChart.ManifestDigest != manDigest {
+		t.Fatal("expected the execution to verify its manifest via the fallback registry URL")
 	}
 	if resolved.Version != "0.1.15" || "sha256:"+hex.EncodeToString(resolved.Hash[:]) != pkgDigest {
 		t.Fatalf("unexpected resolved version/hash: %s / %x", resolved.Version, resolved.Hash)

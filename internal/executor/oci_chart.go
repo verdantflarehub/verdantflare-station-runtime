@@ -88,7 +88,9 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 		return Target{}, false
 	}
 
-	cacheKey := appID + "@" + appVersion + "@" + templateDigest
+	// Inspection can resolve a package without its release manifest. Execution
+	// must verify the supplied manifest before reusing the resolved target.
+	cacheKey := appID + "@" + appVersion + "@" + releaseDigest + "@" + templateDigest
 	s.mu.Lock()
 	if !fresh && s.cache != nil {
 		if cached, ok := s.cache[cacheKey]; ok {
