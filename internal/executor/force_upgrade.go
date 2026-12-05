@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -299,6 +300,12 @@ func logForceHandover(t Target, operation, mode string, c forceLedgerCounts) {
 		"mode", mode, "recoverable", c.Recoverable, "stages", c.Stages)
 }
 
+// forceHolds remembers, per force operation, whether this Runtime process took
+// a channel admission hold. Finish skips the release when it is known that no
+// hold was taken (trusted ledger mode, no ready replica). After a Runtime
+// restart the entry is gone and Finish falls back to a best-effort release.
+var forceHolds sync.Map
+
 // runForceUpgrade wraps the Helm mutation: a failed mutation reopens admission
 // held by this operation before the failure is reported.
 func runForceUpgrade(ctx context.Context, current *release.Release, t Target, operation string, env forceHandoverEnv, apply func() error) error {
@@ -306,6 +313,7 @@ func runForceUpgrade(ctx context.Context, current *release.Release, t Target, op
 	if err != nil {
 		return err
 	}
+	forceHolds.Store(operation, held != nil)
 	if err := apply(); err != nil {
 		_ = releaseUpgradeHandover(ctx, held, t, operation, env.probe)
 		return err
@@ -404,6 +412,11 @@ func (h *HelmLifecycle) forceHandoverEnv() forceHandoverEnv {
 // a transient transport failure is returned, so the step retries the release;
 // a target without the endpoint or with an expired hold has nothing to reopen.
 func (h *HelmLifecycle) FinishForceUpgrade(ctx context.Context, t Target, operation string) error {
+	if v, ok := forceHolds.Load(operation); ok && !v.(bool) {
+		forceHolds.Delete(operation)
+		slog.Info("force_upgrade_release_skipped", "app_id", t.AppID, "operation_id", operation, "reason", "no_hold_taken")
+		return nil
+	}
 	cfg, err := h.configuration(t.Deployment.Namespace)
 	if err != nil {
 		return err
@@ -419,6 +432,7 @@ func (h *HelmLifecycle) FinishForceUpgrade(ctx context.Context, t Target, operat
 	if err := releaseUpgradeHandover(ctx, d, t, operation, h.channelProbe()); errors.Is(err, errForceHandoverRetry) {
 		return err
 	}
+	forceHolds.Delete(operation)
 	return nil
 }
 

@@ -503,3 +503,35 @@ func TestForceLedgerPodRequiresVerifiedRunningContainer(t *testing.T) {
 		t.Fatal("ambiguous ledger pod accepted")
 	}
 }
+
+func TestForceUpgradeFinishSkipsReleaseWithoutHold(t *testing.T) {
+	ledgerOutput := []byte(`{"in_process":0,"recoverable":1,"schema_version":1,"stages":{"submission_unknown":1},"unverifiable":0}`)
+	// A lifecycle without Kubernetes access: reaching the release path fails,
+	// so a nil error proves the release was skipped.
+	bare := &HelmLifecycle{}
+
+	ledgerOp := uuid.NewString()
+	stub := &handoverStub{ready: 1, output: ledgerOutput, replies: map[string]handoverReply{}}
+	if err := runForceUpgrade(context.Background(), forceRelease("0.5.21", forceChannelYAML), forceTarget(), ledgerOp, stub.env(), func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := bare.FinishForceUpgrade(context.Background(), forceTarget(), ledgerOp); err != nil {
+		t.Fatal("trusted ledger mode took no hold and must not attempt a release:", err)
+	}
+	if _, ok := forceHolds.Load(ledgerOp); ok {
+		t.Fatal("skipped release must forget the operation")
+	}
+
+	heldOp := uuid.NewString()
+	stub = &handoverStub{ready: 1, replies: map[string]handoverReply{"hold": held(0, 1, 0), "release": openReply}}
+	if err := runForceUpgrade(context.Background(), forceRelease("0.5.30", forceChannelYAML), forceTarget(), heldOp, stub.env(), func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := bare.FinishForceUpgrade(context.Background(), forceTarget(), heldOp); err == nil {
+		t.Fatal("a held operation must go through the release path")
+	}
+
+	if err := bare.FinishForceUpgrade(context.Background(), forceTarget(), uuid.NewString()); err == nil {
+		t.Fatal("an operation unknown after a Runtime restart must fall back to a release attempt")
+	}
+}
