@@ -40,6 +40,10 @@ type channelActivityDeclaration struct {
 type channelActivityProbe struct {
 	Getenv func(string) string
 	Do     func(*http.Request) (*http.Response, error)
+	// Ready reports ready replicas of the running workload. A workload with no
+	// ready replica cannot own in-flight calls (persisted records survive in the
+	// PVC), so the gate must not block the upgrade that repairs it.
+	Ready func(ctx context.Context, namespace, name string) (int32, error)
 }
 
 func defaultChannelActivityProbe() channelActivityProbe {
@@ -88,10 +92,19 @@ func declaredChannelActivity(rel *release.Release) (*channelActivityDeclaration,
 
 // checkChannelActivity refuses an upgrade while the running channel reports
 // in-flight calls, and fails closed when occupancy cannot be proven.
-func checkChannelActivity(ctx context.Context, rel *release.Release, appID, namespace string, probe channelActivityProbe) error {
+func checkChannelActivity(ctx context.Context, rel *release.Release, appID, namespace, workload string, probe channelActivityProbe) error {
 	d, err := declaredChannelActivity(rel)
 	if err != nil || d == nil {
 		return err
+	}
+	if probe.Ready != nil {
+		ready, err := probe.Ready(ctx, namespace, workload)
+		if err != nil {
+			return fmt.Errorf("%w: workload readiness is unknown", errOCIActivityUnavailable)
+		}
+		if ready == 0 {
+			return nil
+		}
 	}
 	token := probe.Getenv(channelActivityTokenEnv(appID))
 	if !validManagementToken(token) {

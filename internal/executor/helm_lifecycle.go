@@ -22,10 +22,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metameta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
+	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/yaml"
 )
 
@@ -332,7 +334,24 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		if h.activityProbe != nil {
 			probe = *h.activityProbe
 		}
-		if err := checkChannelActivity(ctx, current, t.AppID, t.Deployment.Namespace, probe); err != nil {
+		if probe.Ready == nil && h.Getter != nil {
+			probe.Ready = func(ctx context.Context, namespace, name string) (int32, error) {
+				config, err := h.Getter.ToRESTConfig()
+				if err != nil {
+					return 0, err
+				}
+				client, err := kubernetes.NewForConfig(config)
+				if err != nil {
+					return 0, err
+				}
+				d, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					return 0, err
+				}
+				return d.Status.ReadyReplicas, nil
+			}
+		}
+		if err := checkChannelActivity(ctx, current, t.AppID, t.Deployment.Namespace, t.Deployment.Name, probe); err != nil {
 			return false, err
 		}
 	}

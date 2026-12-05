@@ -57,7 +57,7 @@ func TestChannelActivityGateSkipsUndeclaredReleases(t *testing.T) {
 		"no channel":     channelRelease(""),
 		"no declaration": channelRelease("schema_version: 1\nchannel_id: apimart\n"),
 	} {
-		if err := checkChannelActivity(context.Background(), rel, "apimart", "verdantflare-app", probe); err != nil {
+		if err := checkChannelActivity(context.Background(), rel, "apimart", "verdantflare-app", "apimart-channel", probe); err != nil {
 			t.Fatalf("%s: undeclared release must keep the previous behavior: %v", name, err)
 		}
 	}
@@ -69,7 +69,7 @@ func TestChannelActivityGateSkipsUndeclaredReleases(t *testing.T) {
 func TestChannelActivityGateIdleAllowsUpgrade(t *testing.T) {
 	var calls []activityCall
 	probe := activityProbe(200, `{"schema_version":1,"scope":"installation","submitted_count":12,"active_count":0}`, &calls)
-	if err := checkChannelActivity(context.Background(), channelRelease(declaredActivity), "apimart", "verdantflare-app", probe); err != nil {
+	if err := checkChannelActivity(context.Background(), channelRelease(declaredActivity), "apimart", "verdantflare-app", "apimart-channel", probe); err != nil {
 		t.Fatalf("idle channel must allow upgrade: %v", err)
 	}
 	want := activityCall{"http://apimart-channel.verdantflare-app.svc.cluster.local:8000/v1/activity", "Bearer " + activityTestToken}
@@ -81,7 +81,7 @@ func TestChannelActivityGateIdleAllowsUpgrade(t *testing.T) {
 func TestChannelActivityGateBusyRefusesUpgrade(t *testing.T) {
 	var calls []activityCall
 	probe := activityProbe(200, `{"schema_version":1,"scope":"installation","submitted_count":12,"active_count":2}`, &calls)
-	err := checkChannelActivity(context.Background(), channelRelease(declaredActivity), "apimart", "verdantflare-app", probe)
+	err := checkChannelActivity(context.Background(), channelRelease(declaredActivity), "apimart", "verdantflare-app", "apimart-channel", probe)
 	if !errors.Is(err, errOCIInstallationBusy) {
 		t.Fatalf("busy channel must refuse upgrade, got %v", err)
 	}
@@ -127,7 +127,7 @@ func TestChannelActivityGateFailsClosed(t *testing.T) {
 				return &http.Response{StatusCode: c.status, Body: io.NopCloser(strings.NewReader(c.body)), Header: http.Header{}}, nil
 			},
 		}
-		err := checkChannelActivity(context.Background(), channelRelease(c.yaml), "apimart", "verdantflare-app", probe)
+		err := checkChannelActivity(context.Background(), channelRelease(c.yaml), "apimart", "verdantflare-app", "apimart-channel", probe)
 		if !errors.Is(err, errOCIActivityUnavailable) {
 			t.Fatalf("%s: expected fail-closed activity error, got %v", name, err)
 		}
@@ -162,5 +162,29 @@ func TestOCIStepMapsBusyChannelToConflict(t *testing.T) {
 	result, err := k.stepOCIChart(ctx, target, "install", "operation-1", "station-1", "org-1")
 	if err != nil || result.Status != "failed" || result.Code != "CONFLICT" || !strings.HasPrefix(result.Message, "INSTALLATION_BUSY") {
 		t.Fatalf("busy channel must surface as INSTALLATION_BUSY conflict: %+v %v", result, err)
+	}
+}
+
+func TestChannelActivityGateSkipsWorkloadWithoutReadyReplica(t *testing.T) {
+	var calls []activityCall
+	probe := activityProbe(200, `{"schema_version":1,"scope":"installation","submitted_count":3,"active_count":2}`, &calls)
+	var asked string
+	probe.Ready = func(_ context.Context, namespace, name string) (int32, error) {
+		asked = namespace + "/" + name
+		return 0, nil
+	}
+	if err := checkChannelActivity(context.Background(), channelRelease(declaredActivity), "apimart", "verdantflare-app", "apimart-channel", probe); err != nil {
+		t.Fatalf("a crashed workload must be repairable by upgrade: %v", err)
+	}
+	if asked != "verdantflare-app/apimart-channel" || len(calls) != 0 {
+		t.Fatalf("unexpected readiness lookup %q or activity probe %+v", asked, calls)
+	}
+	probe.Ready = func(context.Context, string, string) (int32, error) { return 1, nil }
+	if err := checkChannelActivity(context.Background(), channelRelease(declaredActivity), "apimart", "verdantflare-app", "apimart-channel", probe); !errors.Is(err, errOCIInstallationBusy) {
+		t.Fatalf("a ready workload with in-flight calls must stay gated: %v", err)
+	}
+	probe.Ready = func(context.Context, string, string) (int32, error) { return 0, fmt.Errorf("api down") }
+	if err := checkChannelActivity(context.Background(), channelRelease(declaredActivity), "apimart", "verdantflare-app", "apimart-channel", probe); !errors.Is(err, errOCIActivityUnavailable) {
+		t.Fatalf("unknown readiness must fail closed: %v", err)
 	}
 }
