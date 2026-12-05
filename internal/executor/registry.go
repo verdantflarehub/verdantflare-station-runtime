@@ -25,6 +25,7 @@ type Target struct {
 	RetainedFalService     *corev1.Service
 	InstallationBindings   []InstallationBinding
 	InstallationID         string
+	ImageUpgrade           *imageUpgradeBinding
 	ManifestRef            string
 	Preinstalled           bool
 	AppCenter              bool

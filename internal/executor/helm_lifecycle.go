@@ -296,6 +296,11 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	if current.Manifest != "" && !releaseBoundToInstallation(current, t, station, org) {
 		return false, errors.New("Helm release installation identity differs")
 	}
+	if t.ImageUpgrade != nil {
+		if previous := imageUpgradeHelmValues(current); previous != nil {
+			vals["station"].(map[string]interface{})["imageUpgradeAdmission"] = previous
+		}
+	}
 	if actionName == "upgrade" {
 		if err := preserveUpgradeSiteValuesWithRender(current, chart, vals, func(v map[string]interface{}) (string, error) { return renderChart(t, v, operation) }); err != nil {
 			return false, err
@@ -354,6 +359,15 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		if err := checkChannelActivity(ctx, current, t.AppID, t.Deployment.Namespace, t.Deployment.Name, probe); err != nil {
 			return false, err
 		}
+	}
+	if actionName == "upgrade" && t.AppID == "image-mcp" {
+		if err := checkImageUpgradeTaskStore(t, current.Manifest, manifest); err != nil {
+			return false, err
+		}
+		if err := imageUpgradeAdmission(ctx, t.Deployment.Namespace, t.ImageUpgrade.operation, "drain", defaultChannelActivityProbe()); err != nil {
+			return false, err
+		}
+		vals["station"].(map[string]interface{})["imageUpgradeAdmission"] = t.ImageUpgrade.helmValues()
 	}
 	upgrade := action.NewUpgrade(cfg)
 	upgrade.Namespace = t.Deployment.Namespace

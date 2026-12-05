@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -39,6 +40,12 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	if t.RecoveryBaselineID == "" && live != nil && live.Annotations[appCenterOperationKey] != "" {
 		creationOperation = live.Annotations[appCenterOperationKey]
 	}
+	if t.AppID == "image-mcp" && action == "upgrade" && t.RecoveryBaselineID == "" {
+		t.ImageUpgrade, err = k.imageUpgradeBinding(ctx, live, operation)
+		if err != nil {
+			return failed("SERVICE_UNAVAILABLE", err.Error()), nil
+		}
+	}
 	changed, err := k.Charts.Ensure(ctx, t, action, creationOperation, station, org)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -48,6 +55,9 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 			// The next protected check can resume one Helm-recorded failure of
 			// this operation, or reject changed ownership and resource identity.
 			return Result{}, err
+		}
+		if errors.Is(err, errImageUpgradeDraining) || errors.Is(err, errImageUpgradeAdmissionRetry) {
+			return Result{"running", "installing", "", ""}, nil
 		}
 		if result, ok := channelActivityResult(err); ok {
 			return result, nil
@@ -93,6 +103,17 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		return Result{"succeeded", "completed", "", ""}, nil
 	}
 	if desired > 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == desired && live.Status.UpdatedReplicas == desired && live.Status.ReadyReplicas == desired && live.Status.AvailableReplicas == desired {
+		if t.ImageUpgrade != nil {
+			finisher, ok := k.Charts.(interface {
+				FinishImageUpgrade(context.Context, Target, string, string) error
+			})
+			if !ok {
+				return failed("SERVICE_UNAVAILABLE", "Image upgrade admission release is unavailable"), nil
+			}
+			if err := finisher.FinishImageUpgrade(ctx, t, station, org); err != nil {
+				return Result{"running", "installing", "", ""}, nil
+			}
+		}
 		return Result{"succeeded", "completed", "", ""}, nil
 	}
 	return Result{"running", "installing", "", ""}, nil
