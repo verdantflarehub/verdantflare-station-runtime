@@ -11,9 +11,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// forceUpgradeFinisher reopens channel admission held by a force upgrade.
+type forceUpgradeFinisher interface {
+	FinishForceUpgrade(context.Context, Target, string) error
+	AbortForceUpgrade(context.Context, Target, string)
+}
+
 func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operation, station, org string) (Result, error) {
 	if k.Charts == nil {
 		return failed("SERVICE_UNAVAILABLE", "Helm execution is unavailable"), nil
+	}
+	if t.ForceUpgrade && (action != "upgrade" || t.AppID == "image-mcp" || t.RecoveryBaselineID != "" || t.AdoptExisting) {
+		return failed("CONFLICT", errForceUnsupported.Error()+": force mode applies only to channel app upgrades; upgrade was not executed"), nil
 	}
 	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
 	live, err := deployments.Get(ctx, t.Deployment.Name, metav1.GetOptions{})
@@ -46,6 +55,9 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 			return failed("SERVICE_UNAVAILABLE", err.Error()), nil
 		}
 	}
+	if t.ForceUpgrade {
+		t.forceOperationID = operation
+	}
 	changed, err := k.Charts.Ensure(ctx, t, action, creationOperation, station, org)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -56,7 +68,8 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 			// this operation, or reject changed ownership and resource identity.
 			return Result{}, err
 		}
-		if errors.Is(err, errImageUpgradeDraining) || errors.Is(err, errImageUpgradeAdmissionRetry) {
+		if errors.Is(err, errImageUpgradeDraining) || errors.Is(err, errImageUpgradeAdmissionRetry) ||
+			errors.Is(err, errForceHandoverDraining) || errors.Is(err, errForceHandoverRetry) {
 			return Result{"running", "installing", "", ""}, nil
 		}
 		if result, ok := channelActivityResult(err); ok {
@@ -92,6 +105,9 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	for _, c := range live.Status.Conditions {
 		if (c.Type == appsv1.DeploymentProgressing && c.Status == corev1.ConditionFalse && c.Reason == "ProgressDeadlineExceeded") ||
 			(c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue) {
+			if aborter, ok := k.Charts.(forceUpgradeFinisher); ok && t.ForceUpgrade {
+				aborter.AbortForceUpgrade(ctx, t, operation)
+			}
 			return failed("SERVICE_UNAVAILABLE", "Chart workload rollout failed"), nil
 		}
 	}
@@ -111,6 +127,15 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 				return failed("SERVICE_UNAVAILABLE", "Image upgrade admission release is unavailable"), nil
 			}
 			if err := finisher.FinishImageUpgrade(ctx, t, station, org); err != nil {
+				return Result{"running", "installing", "", ""}, nil
+			}
+		}
+		if t.ForceUpgrade {
+			finisher, ok := k.Charts.(forceUpgradeFinisher)
+			if !ok {
+				return failed("SERVICE_UNAVAILABLE", "Force upgrade admission release is unavailable"), nil
+			}
+			if err := finisher.FinishForceUpgrade(ctx, t, operation); err != nil {
 				return Result{"running", "installing", "", ""}, nil
 			}
 		}

@@ -40,6 +40,12 @@ type Target struct {
 	DiskBytes              int64
 	Hash                   [32]byte
 	OCIChart               *OCIChartMeta
+	// ForceUpgrade replaces the INSTALLATION_BUSY refusal with a verified
+	// in-flight handover (guard protocol 5). forceOperationID is the executing
+	// Operation; Helm receives the creation Operation instead.
+	ForceUpgrade          bool
+	ForceBasisOperationID string
+	forceOperationID      string
 }
 type registryEntry struct {
 	RetainedFalService   *corev1.Service       `json:"retained_fal_service,omitempty"`

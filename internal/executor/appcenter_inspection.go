@@ -23,7 +23,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		!validName(in.AppId) || !versionPattern.MatchString(in.AppVersion) || len(in.AppVersion) > 64 || !appCenterDigest.MatchString(in.TemplateDigest) {
 		return nil, invalid
 	}
-	if in.SchemaVersion >= 3 {
+	if in.SchemaVersion >= 3 && in.SchemaVersion != appCenterForceUpgradeProtocol {
 		if !validName(in.RecoveryBaselineId) || !appCenterDigest.MatchString(in.RecoveryBaselineDigest) {
 			return nil, invalid
 		}

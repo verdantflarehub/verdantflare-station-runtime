@@ -44,7 +44,17 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 		c.ExpectedWorkloadUid != "" || c.PreinstalledRelease != nil {
 		return invalid
 	}
-	if g.SchemaVersion >= 3 {
+	if g.SchemaVersion == appCenterForceUpgradeProtocol {
+		// A force upgrade overrides one earlier INSTALLATION_BUSY refusal and is
+		// never combined with recovery.
+		basis, err := uuid.Parse(g.ForceBasisOperationId)
+		if err != nil || basis == uuid.Nil || basis.String() != g.ForceBasisOperationId || g.ForceBasisOperationId == c.OperationId ||
+			g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
+			return invalid
+		}
+	} else if g.ForceBasisOperationId != "" {
+		return invalid
+	} else if g.SchemaVersion >= 3 {
 		if !validName(g.RecoveryBaselineId) || !appCenterDigest.MatchString(g.RecoveryBaselineDigest) {
 			return invalid
 		}
@@ -65,6 +75,10 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 	return nil
 }
 
+// Version 5 is an administrator force upgrade of an OCI channel app. Executors
+// that predate it reject the version instead of running an ordinary upgrade.
+const appCenterForceUpgradeProtocol = 5
+
 // Version 2 fences same-version recovery against rollback to an executor that
 // predates the live-image version floor. Other commands retain protocol 1.
 func appCenterProtocolSupported(version uint32, action string) bool {
@@ -75,6 +89,8 @@ func appCenterProtocolSupported(version uint32, action string) bool {
 		return action == "upgrade"
 	case 4:
 		return action == "install"
+	case appCenterForceUpgradeProtocol:
+		return action == "upgrade"
 	default:
 		return false
 	}
@@ -98,5 +114,8 @@ func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) 
 	t.AppCenter, t.InstallationID, t.ExpectedUID = true, in.InstallationId, guard.WorkloadUid
 	t.AdoptExisting = guard.SchemaVersion == 4
 	t.RecoveryBaselineID, t.RecoveryBaselineDigest = guard.RecoveryBaselineId, guard.RecoveryBaselineDigest
+	if guard.SchemaVersion == appCenterForceUpgradeProtocol {
+		t.ForceUpgrade, t.ForceBasisOperationID = true, guard.ForceBasisOperationId
+	}
 	return t, nil
 }

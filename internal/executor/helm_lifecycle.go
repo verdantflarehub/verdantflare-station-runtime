@@ -42,6 +42,34 @@ type HelmLifecycle struct {
 	Getter genericclioptions.RESTClientGetter
 	// activityProbe overrides the channel upgrade gate transport in tests.
 	activityProbe *channelActivityProbe
+	// forceLedger overrides the trusted ledger exec transport in tests.
+	forceLedger func(context.Context, string, string, forceLedgerReader) ([]byte, error)
+}
+
+// channelProbe returns the channel transport with a live readiness lookup.
+func (h *HelmLifecycle) channelProbe() channelActivityProbe {
+	probe := defaultChannelActivityProbe()
+	if h.activityProbe != nil {
+		probe = *h.activityProbe
+	}
+	if probe.Ready == nil && h.Getter != nil {
+		probe.Ready = func(ctx context.Context, namespace, name string) (int32, error) {
+			config, err := h.Getter.ToRESTConfig()
+			if err != nil {
+				return 0, err
+			}
+			client, err := kubernetes.NewForConfig(config)
+			if err != nil {
+				return 0, err
+			}
+			d, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return 0, err
+			}
+			return d.Status.ReadyReplicas, nil
+		}
+	}
+	return probe
 }
 
 const helmPendingGrace = 6 * time.Minute
@@ -334,29 +362,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	if actionName == "install" && current.Manifest != "" && !reflect.DeepEqual(current.Config, vals) {
 		return false, errors.New("existing Helm release has different installation values")
 	}
-	if actionName == "upgrade" && current.Manifest != "" {
-		probe := defaultChannelActivityProbe()
-		if h.activityProbe != nil {
-			probe = *h.activityProbe
-		}
-		if probe.Ready == nil && h.Getter != nil {
-			probe.Ready = func(ctx context.Context, namespace, name string) (int32, error) {
-				config, err := h.Getter.ToRESTConfig()
-				if err != nil {
-					return 0, err
-				}
-				client, err := kubernetes.NewForConfig(config)
-				if err != nil {
-					return 0, err
-				}
-				d, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-				if err != nil {
-					return 0, err
-				}
-				return d.Status.ReadyReplicas, nil
-			}
-		}
-		if err := checkChannelActivity(ctx, current, t.AppID, t.Deployment.Namespace, t.Deployment.Name, probe); err != nil {
+	// A force upgrade replaces this refusal with the handover right before Helm.
+	if actionName == "upgrade" && current.Manifest != "" && !t.ForceUpgrade {
+		if err := checkChannelActivity(ctx, current, t.AppID, t.Deployment.Namespace, t.Deployment.Name, h.channelProbe()); err != nil {
 			return false, err
 		}
 	}
@@ -379,7 +387,15 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		}
 		upgrade.TakeOwnership = true
 	}
-	_, err = upgrade.RunWithContext(ctx, t.AppID, chart, vals)
+	run := func() error {
+		_, err := upgrade.RunWithContext(ctx, t.AppID, chart, vals)
+		return err
+	}
+	if actionName == "upgrade" && t.ForceUpgrade {
+		err = runForceUpgrade(ctx, current, t, t.forceOperationID, h.forceHandoverEnv(), run)
+	} else {
+		err = run()
+	}
 	return err == nil, err
 }
 
