@@ -117,6 +117,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caller, err := h.Service.Callers.Authenticate(r.Header.Get("Authorization"))
+	if err != nil && h.Service.DynamicCallers != nil {
+		caller, err = h.Service.DynamicCallers.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	}
 	if err != nil {
 		writeMappedError(w, err)
 		return

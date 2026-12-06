@@ -22,6 +22,7 @@ type Service struct {
 	Pool                   *pgxpool.Pool
 	StationID              string
 	Callers                CallerRegistry
+	DynamicCallers         *DynamicCallerSource
 	AppGPUQuota            int
 	MaxTelemetryAge        time.Duration
 	CutoverCompleted       bool

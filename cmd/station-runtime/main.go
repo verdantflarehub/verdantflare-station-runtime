@@ -333,10 +333,16 @@ func run() int {
 				}).ResolveToken
 			}
 		}
+		var dynamicCallers *scheduler.DynamicCallerSource
+		if driver.Client != nil {
+			// Apps installed by this Runtime get a minted token; no restart needed.
+			dynamicCallers = &scheduler.DynamicCallerSource{Kube: driver.Client, Namespace: "verdantflare-app", Static: gpuCallers}
+		}
 		gpuSvc = &scheduler.Service{
 			Pool:             schedPool,
 			StationID:        station,
 			Callers:          gpuCallers,
+			DynamicCallers:   dynamicCallers,
 			AppGPUQuota:      quota,
 			CutoverCompleted: strings.EqualFold(strings.TrimSpace(os.Getenv("STATION_GPU_CUTOVER_COMPLETED")), "true"),
 			InstanceDir:      instanceDir,

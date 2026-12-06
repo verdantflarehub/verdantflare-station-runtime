@@ -40,6 +40,8 @@ type ChartLifecycle interface {
 
 type HelmLifecycle struct {
 	Getter genericclioptions.RESTClientGetter
+	// Client mints and revokes per-App GPU scheduler caller Secrets.
+	Client kubernetes.Interface
 	// activityProbe overrides the channel upgrade gate transport in tests.
 	activityProbe *channelActivityProbe
 	// forceLedger overrides the trusted ledger exec transport in tests.
@@ -291,7 +293,11 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		if actionName != "install" || t.AdoptExisting {
 			return false, errors.New("Helm release is absent during upgrade")
 		}
-		if _, err := renderChart(t, vals, operation); err != nil {
+		manifest, err := renderChart(t, vals, operation)
+		if err != nil {
+			return false, err
+		}
+		if err := ensureGPUCaller(ctx, h.Client, t, manifest); err != nil {
 			return false, err
 		}
 		install := action.NewInstall(cfg)
@@ -336,6 +342,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	}
 	manifest, err := renderChart(t, vals, operation)
 	if err != nil {
+		return false, err
+	}
+	if err := ensureGPUCaller(ctx, h.Client, t, manifest); err != nil {
 		return false, err
 	}
 	if current.Manifest != "" {
@@ -721,13 +730,13 @@ func (h *HelmLifecycle) Uninstall(ctx context.Context, t Target, station, org st
 	}
 	current, err := cfg.Releases.Last(t.AppID)
 	if errors.Is(err, driver.ErrReleaseNotFound) {
-		return false, nil
+		return false, revokeGPUCaller(ctx, h.Client, t)
 	}
 	if err != nil {
 		return false, err
 	}
 	if current.Info != nil && current.Info.Status == release.StatusUninstalled {
-		return false, nil
+		return false, revokeGPUCaller(ctx, h.Client, t)
 	}
 	if current.Info != nil && current.Info.Status == release.StatusUninstalling {
 		if current.Namespace == t.Deployment.Namespace && releaseBoundToInstallation(current, t, station, org) &&
@@ -757,8 +766,10 @@ func (h *HelmLifecycle) Uninstall(ctx context.Context, t Target, station, org st
 	uninstall := action.NewUninstall(cfg)
 	uninstall.Wait = false
 	uninstall.DisableHooks = true
-	_, err = uninstall.Run(t.AppID)
-	return err == nil, err
+	if _, err = uninstall.Run(t.AppID); err != nil {
+		return false, err
+	}
+	return true, revokeGPUCaller(ctx, h.Client, t)
 }
 
 func checkPVCRetention(manifest string) error {
