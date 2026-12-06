@@ -57,19 +57,14 @@ func channelActivityTokenEnv(appID string) string {
 	return "STATION_APP_" + strings.ToUpper(strings.ReplaceAll(appID, "-", "_")) + "_TOKEN"
 }
 
-// declaredChannelActivity returns nil when the running Chart has no activity
-// declaration. A present but malformed declaration is an error (fail closed).
-func declaredChannelActivity(rel *release.Release) (*channelActivityDeclaration, error) {
-	if rel == nil || rel.Chart == nil {
-		return nil, nil
-	}
-	var raw []byte
-	for _, file := range rel.Chart.Files {
-		if file != nil && file.Name == "channel.yaml" {
-			raw = file.Data
-			break
-		}
-	}
+type channelActivityPayload struct {
+	SchemaVersion  int    `json:"schema_version"`
+	Scope          string `json:"scope"`
+	ActiveCount    int    `json:"active_count"`
+	SubmittedCount int    `json:"submitted_count"`
+}
+
+func parseChannelActivityYAML(raw []byte) (*channelActivityDeclaration, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -90,6 +85,78 @@ func declaredChannelActivity(rel *release.Release) (*channelActivityDeclaration,
 	return &d, nil
 }
 
+// declaredChannelActivity returns nil when the running Chart has no activity
+// declaration. A present but malformed declaration is an error (fail closed).
+func declaredChannelActivity(rel *release.Release) (*channelActivityDeclaration, error) {
+	if rel == nil || rel.Chart == nil {
+		return nil, nil
+	}
+	var raw []byte
+	for _, file := range rel.Chart.Files {
+		if file != nil && file.Name == "channel.yaml" {
+			raw = file.Data
+			break
+		}
+	}
+	return parseChannelActivityYAML(raw)
+}
+
+// readChannelActivity fetches the channel /v1/activity payload without applying
+// the upgrade occupancy gate (active_count > 0 is returned as a normal fact).
+func readChannelActivity(ctx context.Context, d *channelActivityDeclaration, appID, namespace string, probe channelActivityProbe) (*channelActivityPayload, error) {
+	if d == nil {
+		return nil, nil
+	}
+	if probe.Getenv == nil || probe.Do == nil {
+		def := defaultChannelActivityProbe()
+		if probe.Getenv == nil {
+			probe.Getenv = def.Getenv
+		}
+		if probe.Do == nil {
+			probe.Do = def.Do
+		}
+	}
+	token := probe.Getenv(channelActivityTokenEnv(appID))
+	if !validManagementToken(token) {
+		return nil, fmt.Errorf("%w: %s is not configured", errOCIActivityUnavailable, channelActivityTokenEnv(appID))
+	}
+	endpoint := "http://" + d.Service + "." + namespace + ".svc.cluster.local:" + strconv.Itoa(d.Port) + d.Path
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid activity endpoint", errOCIActivityUnavailable)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := probe.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: activity endpoint is unreachable", errOCIActivityUnavailable)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: activity endpoint returned HTTP %d", errOCIActivityUnavailable, res.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, channelActivityResponseSize+1))
+	if err != nil || int64(len(body)) > channelActivityResponseSize {
+		return nil, fmt.Errorf("%w: activity response is unreadable", errOCIActivityUnavailable)
+	}
+	var activity struct {
+		Schema    *int   `json:"schema_version"`
+		Scope     string `json:"scope"`
+		Active    *int   `json:"active_count"`
+		Submitted *int   `json:"submitted_count"`
+	}
+	checked, err := strictjson.ReadValue(bytes.NewReader(body), channelActivityResponseSize)
+	if err != nil || json.Unmarshal(checked, &activity) != nil || activity.Schema == nil || *activity.Schema != 1 || activity.Scope != "installation" ||
+		activity.Active == nil || activity.Submitted == nil || *activity.Active < 0 || *activity.Submitted < *activity.Active {
+		return nil, fmt.Errorf("%w: activity response does not match the channel contract", errOCIActivityUnavailable)
+	}
+	return &channelActivityPayload{
+		SchemaVersion:  *activity.Schema,
+		Scope:          activity.Scope,
+		ActiveCount:    *activity.Active,
+		SubmittedCount: *activity.Submitted,
+	}, nil
+}
+
 // checkChannelActivity refuses an upgrade while the running channel reports
 // in-flight calls, and fails closed when occupancy cannot be proven.
 func checkChannelActivity(ctx context.Context, rel *release.Release, appID, namespace, workload string, probe channelActivityProbe) error {
@@ -106,41 +173,12 @@ func checkChannelActivity(ctx context.Context, rel *release.Release, appID, name
 			return nil
 		}
 	}
-	token := probe.Getenv(channelActivityTokenEnv(appID))
-	if !validManagementToken(token) {
-		return fmt.Errorf("%w: %s is not configured", errOCIActivityUnavailable, channelActivityTokenEnv(appID))
-	}
-	endpoint := "http://" + d.Service + "." + namespace + ".svc.cluster.local:" + strconv.Itoa(d.Port) + d.Path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	activity, err := readChannelActivity(ctx, d, appID, namespace, probe)
 	if err != nil {
-		return fmt.Errorf("%w: invalid activity endpoint", errOCIActivityUnavailable)
+		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	res, err := probe.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: activity endpoint is unreachable", errOCIActivityUnavailable)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: activity endpoint returned HTTP %d", errOCIActivityUnavailable, res.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, channelActivityResponseSize+1))
-	if err != nil || int64(len(body)) > channelActivityResponseSize {
-		return fmt.Errorf("%w: activity response is unreadable", errOCIActivityUnavailable)
-	}
-	var activity struct {
-		Schema    *int   `json:"schema_version"`
-		Scope     string `json:"scope"`
-		Active    *int   `json:"active_count"`
-		Submitted *int   `json:"submitted_count"`
-	}
-	checked, err := strictjson.ReadValue(bytes.NewReader(body), channelActivityResponseSize)
-	if err != nil || json.Unmarshal(checked, &activity) != nil || activity.Schema == nil || *activity.Schema != 1 || activity.Scope != "installation" ||
-		activity.Active == nil || activity.Submitted == nil || *activity.Active < 0 || *activity.Submitted < *activity.Active {
-		return fmt.Errorf("%w: activity response does not match the channel contract", errOCIActivityUnavailable)
-	}
-	if *activity.Active != 0 {
-		return fmt.Errorf("%w: %d in-flight calls", errOCIInstallationBusy, *activity.Active)
+	if activity.ActiveCount != 0 {
+		return fmt.Errorf("%w: %d in-flight calls", errOCIInstallationBusy, activity.ActiveCount)
 	}
 	return nil
 }

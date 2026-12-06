@@ -19,13 +19,17 @@ import (
 type Service struct {
 	pb.UnimplementedAppRuntimeServer
 	pb.UnimplementedAppCenterRuntimeServer
-	Pool      *pgxpool.Pool
-	StationID string
-	Targets   map[string]Target
-	Charts    *OCIChartSource
-	Driver    Driver
-	Timeout   time.Duration
-	Releases  *releasebinding.Source
+	Pool           *pgxpool.Pool
+	StationID      string
+	Targets        map[string]Target
+	Charts         *OCIChartSource
+	Driver         Driver
+	Timeout        time.Duration
+	Releases       *releasebinding.Source
+	SnapshotReader SnapshotKubernetesReader
+	SnapshotProbe  *channelActivityProbe
+	SnapshotEtcd   *etcdSnapshotClient
+	SnapshotNow    func() time.Time
 }
 
 func (s *Service) Reconcile(ctx context.Context, in *pb.AppRequest) (*pb.AppProgress, error) {

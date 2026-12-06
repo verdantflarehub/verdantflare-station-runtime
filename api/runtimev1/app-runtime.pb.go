@@ -21,6 +21,166 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type AppSnapshotRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SchemaVersion  uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
+	OrganizationId string                 `protobuf:"bytes,2,opt,name=organization_id,json=organizationId,proto3" json:"organization_id,omitempty"`
+	StationId      string                 `protobuf:"bytes,3,opt,name=station_id,json=stationId,proto3" json:"station_id,omitempty"`
+	InstallationId string                 `protobuf:"bytes,4,opt,name=installation_id,json=installationId,proto3" json:"installation_id,omitempty"`
+	AppId          string                 `protobuf:"bytes,5,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	AppVersion     string                 `protobuf:"bytes,6,opt,name=app_version,json=appVersion,proto3" json:"app_version,omitempty"`
+	TemplateDigest string                 `protobuf:"bytes,7,opt,name=template_digest,json=templateDigest,proto3" json:"template_digest,omitempty"`
+	CategoryHint   string                 `protobuf:"bytes,8,opt,name=category_hint,json=categoryHint,proto3" json:"category_hint,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *AppSnapshotRequest) Reset() {
+	*x = AppSnapshotRequest{}
+	mi := &file_app_runtime_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppSnapshotRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppSnapshotRequest) ProtoMessage() {}
+
+func (x *AppSnapshotRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_app_runtime_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppSnapshotRequest.ProtoReflect.Descriptor instead.
+func (*AppSnapshotRequest) Descriptor() ([]byte, []int) {
+	return file_app_runtime_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *AppSnapshotRequest) GetSchemaVersion() uint32 {
+	if x != nil {
+		return x.SchemaVersion
+	}
+	return 0
+}
+
+func (x *AppSnapshotRequest) GetOrganizationId() string {
+	if x != nil {
+		return x.OrganizationId
+	}
+	return ""
+}
+
+func (x *AppSnapshotRequest) GetStationId() string {
+	if x != nil {
+		return x.StationId
+	}
+	return ""
+}
+
+func (x *AppSnapshotRequest) GetInstallationId() string {
+	if x != nil {
+		return x.InstallationId
+	}
+	return ""
+}
+
+func (x *AppSnapshotRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *AppSnapshotRequest) GetAppVersion() string {
+	if x != nil {
+		return x.AppVersion
+	}
+	return ""
+}
+
+func (x *AppSnapshotRequest) GetTemplateDigest() string {
+	if x != nil {
+		return x.TemplateDigest
+	}
+	return ""
+}
+
+func (x *AppSnapshotRequest) GetCategoryHint() string {
+	if x != nil {
+		return x.CategoryHint
+	}
+	return ""
+}
+
+type AppSnapshotResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SchemaVersion uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
+	TakenAt       string                 `protobuf:"bytes,2,opt,name=taken_at,json=takenAt,proto3" json:"taken_at,omitempty"`
+	SnapshotJson  []byte                 `protobuf:"bytes,3,opt,name=snapshot_json,json=snapshotJson,proto3" json:"snapshot_json,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppSnapshotResponse) Reset() {
+	*x = AppSnapshotResponse{}
+	mi := &file_app_runtime_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppSnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppSnapshotResponse) ProtoMessage() {}
+
+func (x *AppSnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_app_runtime_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppSnapshotResponse.ProtoReflect.Descriptor instead.
+func (*AppSnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_app_runtime_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *AppSnapshotResponse) GetSchemaVersion() uint32 {
+	if x != nil {
+		return x.SchemaVersion
+	}
+	return 0
+}
+
+func (x *AppSnapshotResponse) GetTakenAt() string {
+	if x != nil {
+		return x.TakenAt
+	}
+	return ""
+}
+
+func (x *AppSnapshotResponse) GetSnapshotJson() []byte {
+	if x != nil {
+		return x.SnapshotJson
+	}
+	return nil
+}
+
 // schema_version 1 retains historical lifecycle behavior. Version 2 fences new
 // OCI upgrades, including same-version recovery, with a live-image version floor;
 // old executors reject version 2 before observation or execution.
@@ -45,7 +205,7 @@ type AppCenterInspection struct {
 
 func (x *AppCenterInspection) Reset() {
 	*x = AppCenterInspection{}
-	mi := &file_app_runtime_proto_msgTypes[0]
+	mi := &file_app_runtime_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -57,7 +217,7 @@ func (x *AppCenterInspection) String() string {
 func (*AppCenterInspection) ProtoMessage() {}
 
 func (x *AppCenterInspection) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[0]
+	mi := &file_app_runtime_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -70,7 +230,7 @@ func (x *AppCenterInspection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppCenterInspection.ProtoReflect.Descriptor instead.
 func (*AppCenterInspection) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{0}
+	return file_app_runtime_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *AppCenterInspection) GetSchemaVersion() uint32 {
@@ -164,7 +324,7 @@ type AppCenterObservation struct {
 
 func (x *AppCenterObservation) Reset() {
 	*x = AppCenterObservation{}
-	mi := &file_app_runtime_proto_msgTypes[1]
+	mi := &file_app_runtime_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -176,7 +336,7 @@ func (x *AppCenterObservation) String() string {
 func (*AppCenterObservation) ProtoMessage() {}
 
 func (x *AppCenterObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[1]
+	mi := &file_app_runtime_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -189,7 +349,7 @@ func (x *AppCenterObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppCenterObservation.ProtoReflect.Descriptor instead.
 func (*AppCenterObservation) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{1}
+	return file_app_runtime_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *AppCenterObservation) GetSchemaVersion() uint32 {
@@ -244,7 +404,7 @@ type AppCenterRequest struct {
 
 func (x *AppCenterRequest) Reset() {
 	*x = AppCenterRequest{}
-	mi := &file_app_runtime_proto_msgTypes[2]
+	mi := &file_app_runtime_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -256,7 +416,7 @@ func (x *AppCenterRequest) String() string {
 func (*AppCenterRequest) ProtoMessage() {}
 
 func (x *AppCenterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[2]
+	mi := &file_app_runtime_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -269,7 +429,7 @@ func (x *AppCenterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppCenterRequest.ProtoReflect.Descriptor instead.
 func (*AppCenterRequest) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{2}
+	return file_app_runtime_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *AppCenterRequest) GetCommand() *AppRequest {
@@ -306,7 +466,7 @@ type AppCenterGuard struct {
 
 func (x *AppCenterGuard) Reset() {
 	*x = AppCenterGuard{}
-	mi := &file_app_runtime_proto_msgTypes[3]
+	mi := &file_app_runtime_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -318,7 +478,7 @@ func (x *AppCenterGuard) String() string {
 func (*AppCenterGuard) ProtoMessage() {}
 
 func (x *AppCenterGuard) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[3]
+	mi := &file_app_runtime_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -331,7 +491,7 @@ func (x *AppCenterGuard) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppCenterGuard.ProtoReflect.Descriptor instead.
 func (*AppCenterGuard) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{3}
+	return file_app_runtime_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *AppCenterGuard) GetSchemaVersion() uint32 {
@@ -413,7 +573,7 @@ type AppRequest struct {
 
 func (x *AppRequest) Reset() {
 	*x = AppRequest{}
-	mi := &file_app_runtime_proto_msgTypes[4]
+	mi := &file_app_runtime_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -425,7 +585,7 @@ func (x *AppRequest) String() string {
 func (*AppRequest) ProtoMessage() {}
 
 func (x *AppRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[4]
+	mi := &file_app_runtime_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -438,7 +598,7 @@ func (x *AppRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppRequest.ProtoReflect.Descriptor instead.
 func (*AppRequest) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{4}
+	return file_app_runtime_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *AppRequest) GetOperationId() string {
@@ -530,7 +690,7 @@ type PreinstalledRelease struct {
 
 func (x *PreinstalledRelease) Reset() {
 	*x = PreinstalledRelease{}
-	mi := &file_app_runtime_proto_msgTypes[5]
+	mi := &file_app_runtime_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -542,7 +702,7 @@ func (x *PreinstalledRelease) String() string {
 func (*PreinstalledRelease) ProtoMessage() {}
 
 func (x *PreinstalledRelease) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[5]
+	mi := &file_app_runtime_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -555,7 +715,7 @@ func (x *PreinstalledRelease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreinstalledRelease.ProtoReflect.Descriptor instead.
 func (*PreinstalledRelease) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{5}
+	return file_app_runtime_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *PreinstalledRelease) GetReleaseRef() string {
@@ -601,7 +761,7 @@ type AppProgress struct {
 
 func (x *AppProgress) Reset() {
 	*x = AppProgress{}
-	mi := &file_app_runtime_proto_msgTypes[6]
+	mi := &file_app_runtime_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -613,7 +773,7 @@ func (x *AppProgress) String() string {
 func (*AppProgress) ProtoMessage() {}
 
 func (x *AppProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[6]
+	mi := &file_app_runtime_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -626,7 +786,7 @@ func (x *AppProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppProgress.ProtoReflect.Descriptor instead.
 func (*AppProgress) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{6}
+	return file_app_runtime_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *AppProgress) GetOperationId() string {
@@ -682,7 +842,22 @@ var File_app_runtime_proto protoreflect.FileDescriptor
 
 const file_app_runtime_proto_rawDesc = "" +
 	"\n" +
-	"\x11app-runtime.proto\x12\x12station.runtime.v1\"\xab\x03\n" +
+	"\x11app-runtime.proto\x12\x12station.runtime.v1\"\xb2\x02\n" +
+	"\x12AppSnapshotRequest\x12%\n" +
+	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12'\n" +
+	"\x0forganization_id\x18\x02 \x01(\tR\x0eorganizationId\x12\x1d\n" +
+	"\n" +
+	"station_id\x18\x03 \x01(\tR\tstationId\x12'\n" +
+	"\x0finstallation_id\x18\x04 \x01(\tR\x0einstallationId\x12\x15\n" +
+	"\x06app_id\x18\x05 \x01(\tR\x05appId\x12\x1f\n" +
+	"\vapp_version\x18\x06 \x01(\tR\n" +
+	"appVersion\x12'\n" +
+	"\x0ftemplate_digest\x18\a \x01(\tR\x0etemplateDigest\x12#\n" +
+	"\rcategory_hint\x18\b \x01(\tR\fcategoryHint\"|\n" +
+	"\x13AppSnapshotResponse\x12%\n" +
+	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12\x19\n" +
+	"\btaken_at\x18\x02 \x01(\tR\atakenAt\x12#\n" +
+	"\rsnapshot_json\x18\x03 \x01(\fR\fsnapshotJson\"\xab\x03\n" +
 	"\x13AppCenterInspection\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12\x17\n" +
 	"\auser_id\x18\x02 \x01(\tR\x06userId\x12'\n" +
@@ -753,10 +928,11 @@ const file_app_runtime_proto_rawDesc = "" +
 	"\f_total_bytes2Z\n" +
 	"\n" +
 	"AppRuntime\x12L\n" +
-	"\tReconcile\x12\x1e.station.runtime.v1.AppRequest\x1a\x1f.station.runtime.v1.AppProgress2\xce\x01\n" +
+	"\tReconcile\x12\x1e.station.runtime.v1.AppRequest\x1a\x1f.station.runtime.v1.AppProgress2\xae\x02\n" +
 	"\x10AppCenterRuntime\x12W\n" +
 	"\x0eReconcileBound\x12$.station.runtime.v1.AppCenterRequest\x1a\x1f.station.runtime.v1.AppProgress\x12a\n" +
-	"\fInspectBound\x12'.station.runtime.v1.AppCenterInspection\x1a(.station.runtime.v1.AppCenterObservationBQZOgithub.com/verdantflarehub/verdantflare-station-runtime/api/runtimev1;runtimev1b\x06proto3"
+	"\fInspectBound\x12'.station.runtime.v1.AppCenterInspection\x1a(.station.runtime.v1.AppCenterObservation\x12^\n" +
+	"\vSnapshotApp\x12&.station.runtime.v1.AppSnapshotRequest\x1a'.station.runtime.v1.AppSnapshotResponseBQZOgithub.com/verdantflarehub/verdantflare-station-runtime/api/runtimev1;runtimev1b\x06proto3"
 
 var (
 	file_app_runtime_proto_rawDescOnce sync.Once
@@ -770,28 +946,32 @@ func file_app_runtime_proto_rawDescGZIP() []byte {
 	return file_app_runtime_proto_rawDescData
 }
 
-var file_app_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_app_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_app_runtime_proto_goTypes = []any{
-	(*AppCenterInspection)(nil),  // 0: station.runtime.v1.AppCenterInspection
-	(*AppCenterObservation)(nil), // 1: station.runtime.v1.AppCenterObservation
-	(*AppCenterRequest)(nil),     // 2: station.runtime.v1.AppCenterRequest
-	(*AppCenterGuard)(nil),       // 3: station.runtime.v1.AppCenterGuard
-	(*AppRequest)(nil),           // 4: station.runtime.v1.AppRequest
-	(*PreinstalledRelease)(nil),  // 5: station.runtime.v1.PreinstalledRelease
-	(*AppProgress)(nil),          // 6: station.runtime.v1.AppProgress
+	(*AppSnapshotRequest)(nil),   // 0: station.runtime.v1.AppSnapshotRequest
+	(*AppSnapshotResponse)(nil),  // 1: station.runtime.v1.AppSnapshotResponse
+	(*AppCenterInspection)(nil),  // 2: station.runtime.v1.AppCenterInspection
+	(*AppCenterObservation)(nil), // 3: station.runtime.v1.AppCenterObservation
+	(*AppCenterRequest)(nil),     // 4: station.runtime.v1.AppCenterRequest
+	(*AppCenterGuard)(nil),       // 5: station.runtime.v1.AppCenterGuard
+	(*AppRequest)(nil),           // 6: station.runtime.v1.AppRequest
+	(*PreinstalledRelease)(nil),  // 7: station.runtime.v1.PreinstalledRelease
+	(*AppProgress)(nil),          // 8: station.runtime.v1.AppProgress
 }
 var file_app_runtime_proto_depIdxs = []int32{
-	4, // 0: station.runtime.v1.AppCenterRequest.command:type_name -> station.runtime.v1.AppRequest
-	3, // 1: station.runtime.v1.AppCenterRequest.guard:type_name -> station.runtime.v1.AppCenterGuard
-	5, // 2: station.runtime.v1.AppRequest.preinstalled_release:type_name -> station.runtime.v1.PreinstalledRelease
-	4, // 3: station.runtime.v1.AppRuntime.Reconcile:input_type -> station.runtime.v1.AppRequest
-	2, // 4: station.runtime.v1.AppCenterRuntime.ReconcileBound:input_type -> station.runtime.v1.AppCenterRequest
-	0, // 5: station.runtime.v1.AppCenterRuntime.InspectBound:input_type -> station.runtime.v1.AppCenterInspection
-	6, // 6: station.runtime.v1.AppRuntime.Reconcile:output_type -> station.runtime.v1.AppProgress
-	6, // 7: station.runtime.v1.AppCenterRuntime.ReconcileBound:output_type -> station.runtime.v1.AppProgress
-	1, // 8: station.runtime.v1.AppCenterRuntime.InspectBound:output_type -> station.runtime.v1.AppCenterObservation
-	6, // [6:9] is the sub-list for method output_type
-	3, // [3:6] is the sub-list for method input_type
+	6, // 0: station.runtime.v1.AppCenterRequest.command:type_name -> station.runtime.v1.AppRequest
+	5, // 1: station.runtime.v1.AppCenterRequest.guard:type_name -> station.runtime.v1.AppCenterGuard
+	7, // 2: station.runtime.v1.AppRequest.preinstalled_release:type_name -> station.runtime.v1.PreinstalledRelease
+	6, // 3: station.runtime.v1.AppRuntime.Reconcile:input_type -> station.runtime.v1.AppRequest
+	4, // 4: station.runtime.v1.AppCenterRuntime.ReconcileBound:input_type -> station.runtime.v1.AppCenterRequest
+	2, // 5: station.runtime.v1.AppCenterRuntime.InspectBound:input_type -> station.runtime.v1.AppCenterInspection
+	0, // 6: station.runtime.v1.AppCenterRuntime.SnapshotApp:input_type -> station.runtime.v1.AppSnapshotRequest
+	8, // 7: station.runtime.v1.AppRuntime.Reconcile:output_type -> station.runtime.v1.AppProgress
+	8, // 8: station.runtime.v1.AppCenterRuntime.ReconcileBound:output_type -> station.runtime.v1.AppProgress
+	3, // 9: station.runtime.v1.AppCenterRuntime.InspectBound:output_type -> station.runtime.v1.AppCenterObservation
+	1, // 10: station.runtime.v1.AppCenterRuntime.SnapshotApp:output_type -> station.runtime.v1.AppSnapshotResponse
+	7, // [7:11] is the sub-list for method output_type
+	3, // [3:7] is the sub-list for method input_type
 	3, // [3:3] is the sub-list for extension type_name
 	3, // [3:3] is the sub-list for extension extendee
 	0, // [0:3] is the sub-list for field type_name
@@ -802,14 +982,14 @@ func file_app_runtime_proto_init() {
 	if File_app_runtime_proto != nil {
 		return
 	}
-	file_app_runtime_proto_msgTypes[6].OneofWrappers = []any{}
+	file_app_runtime_proto_msgTypes[8].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_runtime_proto_rawDesc), len(file_app_runtime_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
