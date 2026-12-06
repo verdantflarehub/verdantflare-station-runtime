@@ -582,7 +582,7 @@ func preserveBoundRecoverySiteValues(current *release.Release, values map[string
 	if current == nil {
 		return errors.New("bound release values absent")
 	}
-	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "runtime", "storage", "persistence", "pvcs", "networkPolicy", "network", "egressProxy", "gpu", "multiAccount", "nodeSelector", "secrets", "turn", "gpuScheduler", "referenceBaseUrl", "cacheRetentionHours", "modelCreditsJson"} {
+	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "runtime", "storage", "persistence", "pvcs", "networkPolicy", "network", "egressProxy", "gpu", "multiAccount", "nodeSelector", "secrets", "turn", "gpuScheduler", "referenceBaseUrl", "cacheRetentionHours", "modelCreditsJson", "analysis"} {
 		value, exists := current.Config[key]
 		if !exists {
 			continue

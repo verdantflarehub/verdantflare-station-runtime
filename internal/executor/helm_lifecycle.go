@@ -104,7 +104,8 @@ func chartValues(t Target, station, org string) map[string]interface{} {
 }
 
 // Keep only explicit site configuration that the previous release can prove
-// has the same default in the target Chart. Version and identity values always
+// has the same default in the target Chart. "analysis" carries the site-created
+// certificate and token Secrets that open a channel's World analysis listener. Version and identity values always
 // come from the verified target rather than an earlier release.
 func preserveUpgradeSiteValues(current *release.Release, next *chart.Chart, values map[string]interface{}) error {
 	return preserveUpgradeSiteValuesWithRender(current, next, values, nil)
@@ -119,7 +120,7 @@ func preserveUpgradeSiteValuesWithRender(current *release.Release, next *chart.C
 	}
 	conflicts := map[string]interface{}{}
 	firstConflict := ""
-	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "runtime", "storage", "persistence", "pvcs"} {
+	for _, key := range []string{"replicas", "services", "channelDiscovery", "gpuTask", "runtime", "storage", "persistence", "pvcs", "analysis"} {
 		override, exists := current.Config[key]
 		if !exists {
 			continue

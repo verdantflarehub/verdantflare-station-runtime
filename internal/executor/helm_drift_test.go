@@ -427,3 +427,40 @@ func TestUpgradeRetainsStrictRuntimeGPUGrantPolicy(t *testing.T) {
 		t.Fatal("changed runtime resource defaults accepted without proof")
 	}
 }
+
+func TestUpgradePreservesChannelAnalysisSiteValues(t *testing.T) {
+	// Google 0.1.30 lost its World analysis listener when the Station takeover
+	// upgrade kept only storage-style keys. The site-created certificate and
+	// token must survive an upgrade whose Chart default is unchanged.
+	defaults := map[string]interface{}{
+		"enabled": false, "existingSecretName": "google-analysis-access", "tokenKey": "token",
+		"tls": map[string]interface{}{"enabled": false, "existingSecretName": ""},
+	}
+	old := &chart.Chart{Values: map[string]interface{}{"analysis": defaults}}
+	next := &chart.Chart{Values: map[string]interface{}{"analysis": defaults}}
+	current := &release.Release{Chart: old, Config: map[string]interface{}{
+		"analysis": map[string]interface{}{"enabled": true,
+			"tls": map[string]interface{}{"enabled": true, "existingSecretName": "google-analysis-tls"}},
+	}}
+	target := map[string]interface{}{"appVersion": "0.1.33"}
+	if err := preserveUpgradeSiteValues(current, next, target); err != nil {
+		t.Fatal(err)
+	}
+	analysis, _ := target["analysis"].(map[string]interface{})
+	if analysis["enabled"] != true || analysis["tls"].(map[string]interface{})["existingSecretName"] != "google-analysis-tls" {
+		t.Fatalf("analysis site values were dropped: %#v", target["analysis"])
+	}
+	// Without an earlier override nothing is invented.
+	empty := map[string]interface{}{}
+	if err := preserveUpgradeSiteValues(&release.Release{Chart: old, Config: map[string]interface{}{}}, next, empty); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := empty["analysis"]; exists {
+		t.Fatal("analysis must not be added without a site override")
+	}
+	// A changed Chart default still requires explicit migration.
+	changed := &chart.Chart{Values: map[string]interface{}{"analysis": map[string]interface{}{"enabled": true}}}
+	if err := preserveUpgradeSiteValues(current, changed, map[string]interface{}{}); err == nil {
+		t.Fatal("changed analysis default was accepted silently")
+	}
+}
