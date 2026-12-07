@@ -1246,7 +1246,7 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 	for _, c := range candidateCards {
 		acc := computeCardAccounting(*c, leases, residencies, leaseID)
 		var bypassID string
-		fit := evaluateCardFit(*c, acc, leasesByID, leaseID, req.PeakBudgetMiB, req.StartupFreeMinMiB, req.HeadroomOverrideMiB, req.PriorityClass, now, maxAge, &bypassID)
+		fit := evaluateWarmCardFit(*c, acc, leasesByID, leases, residencies, req, leaseID, now, maxAge, &bypassID)
 		if quotaBlocked {
 			fit.ImmediateFit = false
 			fit.DrainingFit = false
@@ -1734,4 +1734,60 @@ func (s *Service) loadDecisionTx(ctx context.Context, tx pgx.Tx, leaseID string,
 		}
 	}
 	return decisionFromRow(r, queuePos, maxSeq), nil
+}
+
+// warmResidencyCredit permits reuse only of a fenced, idle residency owned by
+// the authenticated app and matched to node-proven processes. Never trust the
+// caller's memory estimate, and never reuse another in-flight lease's memory.
+func warmResidencyCredit(card cardLockState, req AcquireRequest, leases []activeLeaseRow, residencies []residencyRow, selfLeaseID string) int64 {
+	if req.PodUID == "" || req.ContainerID == "" || req.BootID == "" || req.NodeUID != card.NodeUID {
+		return 0
+	}
+	for _, l := range leases {
+		if l.LeaseID == selfLeaseID || l.State == "queued" || l.State == "draining" {
+			continue
+		}
+		if slices.Contains(l.GPUUUIDs, card.GPUUUID) && holderMatchesAttributedProcess(req.PodUID, req.ContainerID, l.PodUID, l.ContainerID) {
+			return 0
+		}
+	}
+	matched := false
+	for _, r := range residencies {
+		if r.NodeUID != card.NodeUID || r.GPUUUID != card.GPUUUID || !holderMatchesAttributedProcess(req.PodUID, req.ContainerID, r.PodUID, r.ContainerID) {
+			continue
+		}
+		if !sameCanonicalAppID(req.HolderAppID, r.AppID) || r.BootID != req.BootID || !r.TemplateUpgraded || !r.isEvictable() || r.Dirty || r.SnapshotRequired {
+			return 0
+		}
+		matched = true
+	}
+	if !matched {
+		return 0
+	}
+	var credit int64
+	for _, p := range card.AttributedProcesses {
+		if p.PodUID != "" && p.ContainerID != "" && p.UsedVRAMMiB > 0 && holderMatchesAttributedProcess(req.PodUID, req.ContainerID, p.PodUID, p.ContainerID) {
+			credit += p.UsedVRAMMiB
+		}
+	}
+	// Protect against contradictory telemetry and cap reuse at the requested peak.
+	return min(credit, max(int64(0), card.MeasuredUsedVRAMMiB-card.DriverOverheadMiB), req.PeakBudgetMiB)
+}
+
+func evaluateWarmCardFit(card cardLockState, acc cardAccounting, leasesByID map[string]*activeLeaseRow, leases []activeLeaseRow, residencies []residencyRow, req AcquireRequest, selfLeaseID string, now time.Time, maxAge time.Duration, bypass *string) cardFitResult {
+	credit := warmResidencyCredit(card, req, leases, residencies, selfLeaseID)
+	if credit > 0 {
+		// Idle VRAM is already excluded from ledgerGrantable. Only the measured-free
+		// constraint needs reuse credit; do not subtract it from the full peak budget.
+		card.MeasuredFreeVRAMMiB = min(card.TotalVRAMMiB-card.DriverOverheadMiB, card.MeasuredFreeVRAMMiB+credit)
+		acc.EvictableMiB = max(int64(0), acc.EvictableMiB-credit)
+		targets := make([]residencyRow, 0, len(acc.EvictTargets))
+		for _, r := range acc.EvictTargets {
+			if !holderMatchesAttributedProcess(req.PodUID, req.ContainerID, r.PodUID, r.ContainerID) {
+				targets = append(targets, r)
+			}
+		}
+		acc.EvictTargets = targets
+	}
+	return evaluateCardFit(card, acc, leasesByID, selfLeaseID, req.PeakBudgetMiB, req.StartupFreeMinMiB, req.HeadroomOverrideMiB, req.PriorityClass, now, maxAge, bypass)
 }
