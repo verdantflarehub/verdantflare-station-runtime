@@ -2284,7 +2284,18 @@ func (s *Service) BindTarget(ctx context.Context, caller CallerIdentity, leaseID
 			}
 			c := cardByUUID[g]
 			acc := computeCardAccounting(*c, leases, residencies, leaseID)
-			fit := evaluateCardFit(*c, acc, leasesByID, leaseID, curPeak, curStartupMin, curHeadroom, priority, now, maxAge, nil)
+			warmReq := AcquireRequest{
+				HolderAppID:         holderApp,
+				NodeUID:             nodeUID,
+				PodUID:              podUID,
+				ContainerID:         containerID,
+				BootID:              bootID,
+				PeakBudgetMiB:       curPeak,
+				StartupFreeMinMiB:   curStartupMin,
+				HeadroomOverrideMiB: curHeadroom,
+				PriorityClass:       priority,
+			}
+			fit := evaluateWarmCardFit(*c, acc, leasesByID, leases, residencies, warmReq, leaseID, now, maxAge, nil)
 			if !fit.ImmediateFit {
 				return LeaseDecision{}, ErrTopologyUnsatisfied
 			}
