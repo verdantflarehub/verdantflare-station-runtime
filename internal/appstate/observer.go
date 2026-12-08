@@ -26,6 +26,15 @@ type Observer struct {
 	HealthTargets []HealthTarget
 }
 
+const appCenterServiceAnnotation = "verdantflare.ai/appcenter-service"
+
+func excludedFromAppCenter(d *appsv1.Deployment) bool {
+	if d == nil {
+		return false
+	}
+	return d.Annotations[appCenterServiceAnnotation] == "false"
+}
+
 func observation(d *appsv1.Deployment, deleted bool) ResourceObservation {
 	a := d.Annotations
 	identityValue := func(key string) string {
@@ -108,6 +117,9 @@ func (o *Observer) inventory(ctx context.Context) ([]ResourceObservation, map[st
 			versions[ns] = list.ResourceVersion
 			for i := range list.Items {
 				d := &list.Items[i]
+				if excludedFromAppCenter(d) {
+					continue
+				}
 				key := ns + "/" + d.Name
 				if d.Namespace != ns || d.Name == "" || d.UID == "" || d.ResourceVersion == "" || seen[key] {
 					return nil, nil, ErrResync
@@ -184,6 +196,9 @@ func (o *Observer) watch(ctx context.Context, versions map[string]string) (<-cha
 					if !valid || d.Namespace != ns || d.UID == "" || d.ResourceVersion == "" {
 						fail()
 						return
+					}
+					if excludedFromAppCenter(d) {
+						continue
 					}
 					select {
 					case updates <- resourceEvent{observation(d, event.Type == watch.Deleted)}:

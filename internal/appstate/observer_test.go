@@ -265,3 +265,15 @@ func TestStateSnapshotSplitsEscapedAnnotationsByByteLimit(t *testing.T) {
 		t.Fatal("resources lost while splitting")
 	}
 }
+
+func TestExcludedFromAppCenterAnnotation(t *testing.T) {
+	heavy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "image-sr-gpu", Annotations: map[string]string{appCenterServiceAnnotation: "false"}}}
+	service := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "image-sr-web", Annotations: map[string]string{appCenterServiceAnnotation: "true"}}}
+	unannotated := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "legacy-app"}}
+	if !excludedFromAppCenter(heavy) {
+		t.Fatal("expected heavy workload annotated false to be excluded")
+	}
+	if excludedFromAppCenter(service) || excludedFromAppCenter(unannotated) || excludedFromAppCenter(nil) {
+		t.Fatal("unexpected exclusion for service/unannotated/nil deployment")
+	}
+}
