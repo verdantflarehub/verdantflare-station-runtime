@@ -339,6 +339,7 @@ func run() int {
 			dynamicCallers = &scheduler.DynamicCallerSource{Kube: driver.Client, Namespace: "verdantflare-app", Static: gpuCallers}
 		}
 		gpuSvc = &scheduler.Service{
+			StopGate:         &scheduler.DBDesiredStateChecker{Pool: pool, StationID: station},
 			Pool:             schedPool,
 			StationID:        station,
 			Callers:          gpuCallers,
@@ -579,20 +580,22 @@ func run() int {
 		go func() { done <- appInstanceServer.ListenAndServe() }()
 	}
 	var gpuSchedulerServer *http.Server
-	if gpuSvc != nil {
+	if driver != nil {
 		gpuAddr := gpuAddrEnv
 		if gpuAddr == "" {
 			gpuAddr = "0.0.0.0:5056"
 		}
 		recCtx, recCancel := context.WithTimeout(ctx, 10*time.Second)
-		if rErr := gpuSvc.ReconcileRestart(recCtx, scheduler.RestartObservation{}); rErr != nil {
-			logger.Warn("gpu_scheduler_startup_reconcile_failed", "error", rErr.Error())
+		if gpuSvc != nil {
+			if rErr := gpuSvc.ReconcileRestart(recCtx, scheduler.RestartObservation{}); rErr != nil {
+				logger.Warn("gpu_scheduler_startup_reconcile_failed", "error", rErr.Error())
+			}
 		}
 		recCancel()
 
 		gpuSchedulerServer = &http.Server{
 			Addr:              gpuAddr,
-			Handler:           scheduler.Handler{Service: gpuSvc},
+			Handler:           runtimeControlMux(scheduler.Handler{Service: gpuSvc}, operatorEngineHandler(driver, pool, station, gpuSvc, logger)),
 			ReadHeaderTimeout: 3 * time.Second,
 			ReadTimeout:       15 * time.Second,
 			WriteTimeout:      25 * time.Second,
@@ -601,6 +604,9 @@ func run() int {
 		}
 		go func() { done <- gpuSchedulerServer.ListenAndServe() }()
 		go func() {
+			if gpuSvc == nil {
+				return
+			}
 			ticker := time.NewTicker(15 * time.Second)
 			defer ticker.Stop()
 			for {

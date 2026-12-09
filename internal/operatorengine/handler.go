@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -49,15 +50,16 @@ type Authenticator interface {
 
 // ParamRule defines one whitelisted template parameter.
 type ParamRule struct {
-	Type       string   // "string", "int", "bool", "artifact_id"
-	Enum       []string // optional allowed string values
-	MaxLen     int      // defaults to MaxParamLen
-	EnvName    string   // fixed target env var name in Job container
-	Required   bool
+	Type     string   // "string", "int", "bool", "artifact_id"
+	Enum     []string // optional allowed string values
+	MaxLen   int      // defaults to MaxParamLen
+	EnvName  string   // fixed target env var name in Job container
+	Required bool
 }
 
 // JobTemplate describes a Chart-registered Job template.
 type JobTemplate struct {
+	Manifest       JobTemplateManifest
 	Name           string
 	Digest         string
 	MaxConcurrency int
@@ -67,20 +69,23 @@ type JobTemplate struct {
 
 // AppScope holds the Chart-registered resources owned by an operator app.
 type AppScope struct {
-	AppID               string
-	Namespace           string
-	InferenceDeployment string
-	ControlDeployment   string
-	JobTemplates        map[string]JobTemplate
+	InstallationID       string
+	ServiceAccount       string
+	InferenceDeployments []string
+	AppID                string
+	Namespace            string
+	InferenceDeployment  string
+	ControlDeployment    string
+	JobTemplates         map[string]JobTemplate
 }
 
 type StatusSnapshot struct {
-	AppID             string `json:"appId"`
-	Deployment        string `json:"deployment"`
-	DesiredReplicas   int32  `json:"desiredReplicas"`
-	ReadyReplicas     int32  `json:"readyReplicas"`
-	LeaseHolder       string `json:"leaseHolder,omitempty"`
-	IdleScaleInSec    *int64 `json:"idleScaleInSec,omitempty"`
+	AppID           string `json:"appId"`
+	Deployment      string `json:"deployment"`
+	DesiredReplicas int32  `json:"desiredReplicas"`
+	ReadyReplicas   int32  `json:"readyReplicas"`
+	LeaseHolder     string `json:"leaseHolder,omitempty"`
+	IdleScaleInSec  *int64 `json:"idleScaleInSec,omitempty"`
 }
 
 type K8sEvent struct {
@@ -125,6 +130,7 @@ type Backend interface {
 }
 
 type Handler struct {
+	jobMu   sync.Mutex
 	Auth    Authenticator
 	Backend Backend
 	Logger  *slog.Logger
@@ -209,6 +215,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "application has no registered operator scope")
+		return
+	}
+	if caller.Namespace != scope.Namespace || caller.ServiceAccount != scope.ServiceAccount && scope.ServiceAccount != "" {
+		writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "caller does not match installed scope")
 		return
 	}
 
@@ -307,6 +317,8 @@ func (h *Handler) handleReclaim(w http.ResponseWriter, r *http.Request, scope Ap
 }
 
 func (h *Handler) handleCreateJob(w http.ResponseWriter, r *http.Request, scope AppScope, started time.Time) {
+	h.jobMu.Lock()
+	defer h.jobMu.Unlock()
 	if stopped, err := h.Backend.IsAppStopped(r.Context(), scope.AppID); err != nil || stopped {
 		h.audit(scope.AppID, "create_job", "", "", "APP_STOPPED", started)
 		writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")

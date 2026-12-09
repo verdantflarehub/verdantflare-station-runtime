@@ -39,6 +39,7 @@ func ParseJobTemplate(raw []byte) (JobTemplate, error) {
 	}
 	sum := sha256.Sum256(canon)
 	return JobTemplate{
+		Manifest:       m,
 		Name:           m.Name,
 		Digest:         "sha256:" + hex.EncodeToString(sum[:]),
 		MaxConcurrency: m.MaxConcurrency,

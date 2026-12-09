@@ -126,6 +126,12 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 		if chartTag != "" && out.Deployment != nil {
 			retagTargetImages(out.Deployment, chartTag)
 		}
+		// An operator conversion may rename the old monolithic target. Resolve its
+		// explicit control-plane Deployment from the verified package as well.
+		candidate, candidateErr := buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
+		if candidateErr == nil && candidate.Deployment.Labels[appCenterServiceLabel] == "true" {
+			out = candidate
+		}
 	} else {
 		out, err = buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
 		if err != nil {
@@ -201,12 +207,13 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 
 	allowedKinds := map[string]bool{
 		"Deployment":            true,
+		"ServiceAccount":        true,
 		"Service":               true,
 		"ConfigMap":             true,
 		"NetworkPolicy":         true,
 		"PersistentVolumeClaim": true,
 	}
-	var deploy *appsv1.Deployment
+	var deployments []*appsv1.Deployment
 	var services []*corev1.Service
 	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(rel.Manifest), 4096)
 	for {
@@ -238,8 +245,12 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 			return Target{}, fmt.Errorf("Chart resource %s is outside namespace %s", head.Metadata.Name, ns)
 		}
 		switch head.Kind {
+		case "ServiceAccount":
+			if head.APIVersion != "v1" {
+				return Target{}, errors.New("invalid ServiceAccount apiVersion")
+			}
 		case "Deployment":
-			if head.APIVersion != "apps/v1" || deploy != nil {
+			if head.APIVersion != "apps/v1" {
 				return Target{}, errors.New("Chart must render exactly one apps/v1 Deployment")
 			}
 			var d appsv1.Deployment
@@ -257,7 +268,7 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 					return Target{}, fmt.Errorf("Chart container %q has invalid image %q", c.Name, c.Image)
 				}
 			}
-			deploy = &d
+			deployments = append(deployments, &d)
 		case "Service":
 			if head.APIVersion != "v1" || len(services) >= 32 {
 				return Target{}, errors.New("Chart Service is invalid or exceeds limit")
@@ -272,8 +283,16 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 			services = append(services, &svc)
 		}
 	}
-	if deploy == nil {
-		return Target{}, errors.New("Chart does not render a Deployment")
+	deploy, err := chartPrimary(deployments)
+	if err != nil {
+		return Target{}, err
+	}
+	if len(deployments) > 1 || deploy.Labels[appCenterServiceLabel] == "true" {
+		for _, d := range deployments {
+			if err := checkOperatorDeployment(d); err != nil {
+				return Target{}, err
+			}
+		}
 	}
 	if err := checkPVCRetention(rel.Manifest); err != nil {
 		return Target{}, err

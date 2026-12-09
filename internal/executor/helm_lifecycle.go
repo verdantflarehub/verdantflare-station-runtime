@@ -194,6 +194,9 @@ func renderChart(t Target, vals map[string]interface{}, operation string) (strin
 	if chart.Metadata == nil || chart.Metadata.Name != t.AppID || chart.Metadata.Version != t.OCIChart.ChartVersion {
 		return "", errors.New("verified Chart identity changed")
 	}
+	if _, err := operatorTemplates(chart); err != nil {
+		return "", err
+	}
 	install := action.NewInstall(new(action.Configuration))
 	install.ClientOnly = true
 	install.DryRun = true
@@ -220,7 +223,8 @@ func renderChart(t Target, vals map[string]interface{}, operation string) (strin
 func checkChartManifest(t Target, manifest string, vals map[string]interface{}) error {
 	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(manifest), 4096)
 	found := false
-	allowedKinds := map[string]bool{"Deployment": true, "Service": true, "ConfigMap": true, "NetworkPolicy": true, "PersistentVolumeClaim": true}
+	var deployments []*appsv1.Deployment
+	allowedKinds := map[string]bool{"Deployment": true, "ServiceAccount": true, "Service": true, "ConfigMap": true, "NetworkPolicy": true, "PersistentVolumeClaim": true}
 	for {
 		var raw map[string]interface{}
 		if err := decoder.Decode(&raw); err != nil {
@@ -242,13 +246,12 @@ func checkChartManifest(t Target, manifest string, vals map[string]interface{}) 
 		if namespace != t.Deployment.Namespace {
 			return fmt.Errorf("Chart resource %s is outside the installation namespace", name)
 		}
-		if kind != "Deployment" || name != t.Deployment.Name {
+		if kind == "ServiceAccount" && raw["apiVersion"] != "v1" {
+			return errors.New("invalid ServiceAccount apiVersion")
+		}
+		if kind != "Deployment" {
 			continue
 		}
-		if found {
-			return errors.New("Chart has duplicate application Deployments")
-		}
-		found = true
 		var rendered appsv1.Deployment
 		encoded, err := json.Marshal(raw)
 		if err != nil {
@@ -257,8 +260,15 @@ func checkChartManifest(t Target, manifest string, vals map[string]interface{}) 
 		if err := json.Unmarshal(encoded, &rendered); err != nil {
 			return err
 		}
-		if !sameImages(&rendered, t.Deployment) {
-			return errors.New("Chart workload image differs from the fixed execution target")
+		if rendered.APIVersion != "apps/v1" {
+			return errors.New("invalid Deployment apiVersion")
+		}
+		deployments = append(deployments, &rendered)
+		if name == t.Deployment.Name {
+			found = true
+			if !sameImages(&rendered, t.Deployment) {
+				return errors.New("Chart workload image differs from the fixed execution target")
+			}
 		}
 		stationValues := vals["station"].(map[string]interface{})
 		for key, value := range map[string]interface{}{
@@ -267,6 +277,20 @@ func checkChartManifest(t Target, manifest string, vals map[string]interface{}) 
 		} {
 			if rendered.Annotations[key] != value {
 				return fmt.Errorf("Chart workload lacks bound %s", key)
+			}
+		}
+	}
+	primary, err := chartPrimary(deployments)
+	if err != nil {
+		return err
+	}
+	if primary.Name != t.Deployment.Name {
+		return errors.New("Chart primary differs from bound Deployment")
+	}
+	if len(deployments) > 1 || primary.Labels[appCenterServiceLabel] == "true" {
+		for _, d := range deployments {
+			if err := checkOperatorDeployment(d); err != nil {
+				return err
 			}
 		}
 	}
@@ -588,6 +612,13 @@ func releaseResourceMatches(expected, live runtime.Object, rel *release.Release,
 		}
 	}
 	switch kind {
+	case "ServiceAccount":
+		for _, field := range []string{"automountServiceAccountToken", "imagePullSecrets", "secrets"} {
+			if specified, ok := want[field]; ok && !specifiedFieldsEqual(specified, have[field]) {
+				return false, nil
+			}
+		}
+		return true, nil
 	case "NetworkPolicy":
 		return networkPolicySpecsEqual(want["spec"], have["spec"]), nil
 	case "Deployment", "Service":

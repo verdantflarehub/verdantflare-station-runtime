@@ -72,6 +72,8 @@ func recoveryIdentityMatches(b recoverybaseline.Baseline, t Target, station, org
 }
 func recoveryTyped(kind string) runtime.Object {
 	switch kind {
+	case "ServiceAccount":
+		return &corev1.ServiceAccount{}
 	case "Deployment":
 		return &appsv1.Deployment{}
 	case "Service":
@@ -201,7 +203,7 @@ func recoveryTargetUnchanged(old, target, live runtime.Object, kind, version str
 			return false, nil
 		}
 	} else {
-		for _, key := range []string{"spec", "data", "binaryData", "immutable"} {
+		for _, key := range []string{"spec", "data", "binaryData", "immutable", "automountServiceAccountToken", "imagePullSecrets", "secrets"} {
 			if !reflect.DeepEqual(desired[key], current[key]) {
 				return false, nil
 			}
@@ -560,6 +562,8 @@ func recoveryResourcePaths(versions map[string]string) map[string]string {
 		}
 		prefix, plural := "/api/v1", ""
 		switch parts[0] {
+		case "ServiceAccount":
+			plural = "serviceaccounts"
 		case "Deployment":
 			prefix, plural = "/apis/apps/v1", "deployments"
 		case "NetworkPolicy":
