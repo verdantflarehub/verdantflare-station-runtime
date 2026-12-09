@@ -8,6 +8,16 @@ import (
 
 const appCenterServiceLabel = "verdantflare.ai/appcenter-service"
 
+func isSubordinateAppCenterDeployment(d *appsv1.Deployment) bool {
+	if d == nil {
+		return false
+	}
+	if d.Labels[appCenterServiceLabel] == "false" {
+		return true
+	}
+	return d.Labels[appCenterServiceLabel] != "true" && d.Annotations[appCenterServiceLabel] == "false"
+}
+
 // A legacy single Deployment needs no role label; multi-workload Charts must
 // explicitly identify one control plane and every subordinate workload.
 func chartPrimary(ds []*appsv1.Deployment) (*appsv1.Deployment, error) {

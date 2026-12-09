@@ -35,6 +35,7 @@ type Target struct {
 	ActivityTokenEnv       string
 	AppID, Version         string
 	Deployment             *appsv1.Deployment
+	SubordinateDeployments []*appsv1.Deployment
 	Services               []*corev1.Service
 	Models                 []string
 	GPU                    int

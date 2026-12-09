@@ -17,26 +17,44 @@ import (
 // entry. The accepted request/guard still supplies installation identity and OCI
 // digests. No package bytes or credential values are added to the wire API.
 type appCenterTargetBinding struct {
-	SchemaVersion        int                   `json:"schemaVersion"`
-	AppID                string                `json:"appId"`
-	AppVersion           string                `json:"appVersion"`
-	TemplateDigest       string                `json:"templateDigest"`
-	Deployment           *appsv1.Deployment    `json:"deployment"`
-	Services             []*corev1.Service     `json:"services"`
-	InstallationBindings []InstallationBinding `json:"installationBindings,omitempty"`
+	SchemaVersion          int                   `json:"schemaVersion"`
+	AppID                  string                `json:"appId"`
+	AppVersion             string                `json:"appVersion"`
+	TemplateDigest         string                `json:"templateDigest"`
+	Deployment             *appsv1.Deployment    `json:"deployment"`
+	SubordinateDeployments []*appsv1.Deployment  `json:"subordinateDeployments,omitempty"`
+	Services               []*corev1.Service     `json:"services"`
+	InstallationBindings   []InstallationBinding `json:"installationBindings,omitempty"`
+}
+
+func sanitizeBoundDeployment(src *appsv1.Deployment) *appsv1.Deployment {
+	if src == nil {
+		return nil
+	}
+	d := src.DeepCopy()
+	d.Status = appsv1.DeploymentStatus{}
+	d.ManagedFields = nil
+	d.ResourceVersion = ""
+	d.UID = ""
+	delete(d.Annotations, "kubectl.kubernetes.io/last-applied-configuration")
+	return d
 }
 
 func encodeAppCenterTarget(t Target) ([]byte, error) {
 	if t.OCIChart == nil {
 		return nil, nil
 	}
-	d := t.Deployment.DeepCopy()
-	d.Status = appsv1.DeploymentStatus{}
-	d.ManagedFields = nil
-	d.ResourceVersion = ""
-	d.UID = ""
-	delete(d.Annotations, "kubectl.kubernetes.io/last-applied-configuration")
-	raw, err := json.Marshal(appCenterTargetBinding{SchemaVersion: 1, AppID: t.AppID, AppVersion: t.Version, TemplateDigest: "sha256:" + hex.EncodeToString(t.Hash[:]), Deployment: d, Services: t.Services, InstallationBindings: t.InstallationBindings})
+	d := sanitizeBoundDeployment(t.Deployment)
+	var subs []*appsv1.Deployment
+	if len(t.SubordinateDeployments) > 0 {
+		subs = make([]*appsv1.Deployment, 0, len(t.SubordinateDeployments))
+		for _, sub := range t.SubordinateDeployments {
+			if sub != nil {
+				subs = append(subs, sanitizeBoundDeployment(sub))
+			}
+		}
+	}
+	raw, err := json.Marshal(appCenterTargetBinding{SchemaVersion: 1, AppID: t.AppID, AppVersion: t.Version, TemplateDigest: "sha256:" + hex.EncodeToString(t.Hash[:]), Deployment: d, SubordinateDeployments: subs, Services: t.Services, InstallationBindings: t.InstallationBindings})
 	if err != nil || len(raw) > 512<<10 {
 		return nil, errors.New("accepted OCI binding exceeds limit")
 	}
@@ -46,11 +64,18 @@ func decodeAppCenterTarget(raw []byte, app, version string, hash []byte) (Target
 	var in appCenterTargetBinding
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if len(raw) > 512<<10 || decoder.Decode(&in) != nil || decoder.Decode(new(any)) != io.EOF || in.SchemaVersion != 1 || in.AppID != app || in.AppVersion != version || len(hash) != 32 || in.TemplateDigest != "sha256:"+hex.EncodeToString(hash) || in.Deployment == nil || !validName(in.Deployment.Namespace) || in.Deployment.Namespace == "default" || !validName(in.Deployment.Name) || len(in.Services) > 32 {
+	if len(raw) > 512<<10 || decoder.Decode(&in) != nil || decoder.Decode(new(any)) != io.EOF || in.SchemaVersion != 1 || in.AppID != app || in.AppVersion != version || len(hash) != 32 || in.TemplateDigest != "sha256:"+hex.EncodeToString(hash) || in.Deployment == nil || !validName(in.Deployment.Namespace) || in.Deployment.Namespace == "default" || !validName(in.Deployment.Name) || len(in.SubordinateDeployments) > 32 || len(in.Services) > 32 {
 		return Target{}, errors.New("accepted OCI binding changed")
 	}
-	out := Target{AppID: app, Version: version, Deployment: in.Deployment, Services: in.Services, InstallationBindings: in.InstallationBindings}
+	out := Target{AppID: app, Version: version, Deployment: in.Deployment, SubordinateDeployments: in.SubordinateDeployments, Services: in.Services, InstallationBindings: in.InstallationBindings}
 	copy(out.Hash[:], hash)
+	seenSub := map[string]bool{out.Deployment.Name: true}
+	for _, sub := range out.SubordinateDeployments {
+		if sub == nil || sub.Namespace != out.Deployment.Namespace || !validName(sub.Name) || seenSub[sub.Name] {
+			return Target{}, errors.New("accepted OCI subordinate workload binding changed")
+		}
+		seenSub[sub.Name] = true
+	}
 	for _, service := range out.Services {
 		if service == nil || service.Namespace != out.Deployment.Namespace || !validName(service.Name) {
 			return Target{}, errors.New("accepted OCI service binding changed")

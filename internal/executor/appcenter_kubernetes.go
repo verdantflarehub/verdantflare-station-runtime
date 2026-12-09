@@ -60,6 +60,25 @@ func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operati
 	return (action == "start" || action == "stop" || action == "restart" || action == "delete" || action == "upgrade") && string(live.UID) == t.ExpectedUID
 }
 
+func appCenterSubordinateMatches(t Target, wanted, live *appsv1.Deployment, action, operation, station, org string) bool {
+	if wanted == nil || live == nil || live.Namespace != wanted.Namespace || live.Name != wanted.Name {
+		return false
+	}
+	compatible := sameImages(live, wanted)
+	if t.OCIChart != nil && action == "upgrade" {
+		compatible = upgradeImagesAllowed(live, wanted)
+	} else if t.OCIChart != nil && action == "delete" {
+		compatible = sameImages(live, wanted) || upgradeImagesAllowed(wanted, live)
+	}
+	if (live.DeletionTimestamp != nil && action != "delete") || !ownedWorkload(live.Annotations, t, station, org) || !compatible {
+		return false
+	}
+	if action == "install" {
+		return live.Annotations[appCenterOperationKey] == operation
+	}
+	return action == "start" || action == "stop" || action == "restart" || action == "delete" || action == "upgrade"
+}
+
 // Compare actual container versions rather than a potentially stale installation
 // or Helm version. Unknown image migrations require an explicit migration path.
 func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
@@ -109,6 +128,8 @@ func stableImageVersion(image string) (string, [3]uint64, bool) {
 	tag, prefix := image[i+1:], ""
 	if j := strings.LastIndex(tag, "-v"); j >= 0 {
 		prefix, tag = tag[:j+2], tag[j+2:]
+	} else if j := strings.LastIndex(tag, "-"); j > 0 && versionPattern.MatchString(tag[j+1:]) {
+		prefix, tag = tag[:j+1], tag[j+1:]
 	} else if strings.HasPrefix(tag, "v") {
 		prefix, tag = "v", tag[1:]
 	}
@@ -164,6 +185,21 @@ func (k *Kubernetes) CheckAppCenter(ctx context.Context, t Target, action, opera
 		return status.Error(codes.Unavailable, "Protected workload observation unavailable")
 	} else if (first && action == "install") || (action == "delete" && t.AbsentDelete) || (first && action == "delete" && live.DeletionTimestamp != nil) || !appCenterWorkloadMatches(t, live, action, operation, station, org) {
 		return conflict
+	}
+	for _, sub := range t.SubordinateDeployments {
+		subLive, err := k.Client.AppsV1().Deployments(sub.Namespace).Get(ctx, sub.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			if action != "install" && action != "upgrade" && !(action == "delete" && (!first || t.AbsentDelete)) {
+				return conflict
+			}
+			continue
+		}
+		if err != nil {
+			return status.Error(codes.Unavailable, "Protected workload observation unavailable")
+		}
+		if (first && action == "install") || (first && action == "delete" && !t.AbsentDelete && subLive.DeletionTimestamp != nil) || !appCenterSubordinateMatches(t, sub, subLive, action, operation, station, org) {
+			return conflict
+		}
 	}
 	for _, wanted := range t.Services {
 		live, err := k.Client.CoreV1().Services(wanted.Namespace).Get(ctx, wanted.Name, metav1.GetOptions{})

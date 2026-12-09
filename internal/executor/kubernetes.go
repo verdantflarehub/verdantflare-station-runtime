@@ -250,16 +250,7 @@ func (k *Kubernetes) Step(ctx context.Context, t Target, action, operation, stat
 		return failed("CONFLICT", "Workload images differ from the registered version"), nil
 	}
 	if action == "stop" {
-		if live.Spec.Replicas != nil && *live.Spec.Replicas == 0 {
-			if live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == 0 {
-				return Result{"succeeded", "completed", "", ""}, nil
-			}
-			return Result{"running", "stopping", "", ""}, nil
-		}
-		zero := int32(0)
-		live.Spec.Replicas = &zero
-		_, err = deployments.Update(ctx, live, metav1.UpdateOptions{})
-		return Result{"running", "stopping", "", ""}, err
+		return k.stepStop(ctx, t, live, operation, station, org)
 	}
 	if action == "restart" {
 		const appCenterRestartKey = "station.verdantflare.com/restart-operation"
@@ -275,15 +266,35 @@ func (k *Kubernetes) Step(ctx context.Context, t Target, action, operation, stat
 		if needsRestart || needsScale {
 			live.Spec.Template.Annotations[appCenterRestartKey] = operation
 			live.Spec.Replicas = &desired
-			_, err = deployments.Update(ctx, live, metav1.UpdateOptions{})
-			return Result{"running", "starting", "", ""}, err
+			if _, err = deployments.Update(ctx, live, metav1.UpdateOptions{}); err != nil {
+				return Result{"running", "starting", "", ""}, err
+			}
+			if scaled, subErr := k.restoreResidentSubordinates(ctx, t, operation, station, org); subErr != nil {
+				return Result{"running", "starting", "", ""}, subErr
+			} else if scaled {
+				return Result{"running", "starting", "", ""}, nil
+			}
+			return Result{"running", "starting", "", ""}, nil
+		}
+		if scaled, subErr := k.restoreResidentSubordinates(ctx, t, operation, station, org); subErr != nil {
+			return Result{"running", "starting", "", ""}, subErr
+		} else if scaled {
+			return Result{"running", "starting", "", ""}, nil
 		}
 		for _, c := range live.Status.Conditions {
 			if c.Type == appsv1.DeploymentProgressing && c.Status == corev1.ConditionFalse && c.Reason == "ProgressDeadlineExceeded" || c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue {
 				return Result{"failed", "starting", "SERVICE_UNAVAILABLE", "Deployment failed to become ready"}, nil
 			}
 		}
-		if live.Status.ObservedGeneration >= live.Generation &&
+		subResult, subReady, subErr := k.checkResidentSubordinatesReady(ctx, t, "restart", operation, station, org)
+		if subErr != nil {
+			return Result{}, subErr
+		}
+		if subResult.Status == "failed" {
+			return subResult, nil
+		}
+		if subReady &&
+			live.Status.ObservedGeneration >= live.Generation &&
 			live.Status.Replicas == desired &&
 			live.Status.UpdatedReplicas == desired &&
 			live.Status.ReadyReplicas == desired &&
@@ -293,9 +304,21 @@ func (k *Kubernetes) Step(ctx context.Context, t Target, action, operation, stat
 		return Result{"running", "starting", "", ""}, nil
 	}
 	if live.Spec.Replicas != nil && *live.Spec.Replicas == 0 {
-		live.Spec.Replicas = t.Deployment.Spec.Replicas
-		_, err = deployments.Update(ctx, live, metav1.UpdateOptions{})
-		return Result{"running", "starting", "", ""}, err
+		desiredPrimary := int32(1)
+		if t.Deployment.Spec.Replicas != nil && *t.Deployment.Spec.Replicas > 0 {
+			desiredPrimary = *t.Deployment.Spec.Replicas
+		}
+		live.Spec.Replicas = &desiredPrimary
+		if _, err = deployments.Update(ctx, live, metav1.UpdateOptions{}); err != nil {
+			return Result{"running", "starting", "", ""}, err
+		}
+		_, subErr := k.restoreResidentSubordinates(ctx, t, operation, station, org)
+		return Result{"running", "starting", "", ""}, subErr
+	}
+	if scaled, subErr := k.restoreResidentSubordinates(ctx, t, operation, station, org); subErr != nil {
+		return Result{"running", "starting", "", ""}, subErr
+	} else if scaled {
+		return Result{"running", "starting", "", ""}, nil
 	}
 	for _, wanted := range t.Services {
 		services := k.Client.CoreV1().Services(wanted.Namespace)
@@ -354,10 +377,148 @@ func (k *Kubernetes) Step(ctx context.Context, t Target, action, operation, stat
 	if live.Spec.Replicas != nil {
 		desired = *live.Spec.Replicas
 	}
-	if desired > 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == desired && live.Status.UpdatedReplicas == desired && live.Status.ReadyReplicas == desired && live.Status.AvailableReplicas == desired {
+	subResult, subReady, subErr := k.checkResidentSubordinatesReady(ctx, t, action, operation, station, org)
+	if subErr != nil {
+		return Result{}, subErr
+	}
+	if subResult.Status == "failed" {
+		return subResult, nil
+	}
+	if subReady && desired > 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == desired && live.Status.UpdatedReplicas == desired && live.Status.ReadyReplicas == desired && live.Status.AvailableReplicas == desired {
 		return Result{"succeeded", "completed", "", ""}, nil
 	}
 	return Result{"running", "starting", "", ""}, nil
+}
+
+func (k *Kubernetes) stepStop(ctx context.Context, t Target, live *appsv1.Deployment, operation, station, org string) (Result, error) {
+	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
+	zero := int32(0)
+	primarySettled := false
+	if live.Spec.Replicas == nil || *live.Spec.Replicas != 0 {
+		live.Spec.Replicas = &zero
+		if _, err := deployments.Update(ctx, live, metav1.UpdateOptions{}); err != nil {
+			return Result{"running", "stopping", "", ""}, err
+		}
+	} else if live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == 0 {
+		primarySettled = true
+	}
+
+	subordinatesSettled := true
+	for _, sub := range t.SubordinateDeployments {
+		subLive, err := deployments.Get(ctx, sub.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return failed("CONFLICT", "Protected subordinate workload disappeared"), nil
+		}
+		if err != nil {
+			return Result{}, err
+		}
+		if t.AppCenter && !appCenterSubordinateMatches(t, sub, subLive, "stop", operation, station, org) {
+			return failed("CONFLICT", "Protected workload identity or ownership changed"), nil
+		}
+		if subLive.Spec.Replicas == nil || *subLive.Spec.Replicas != 0 {
+			subCopy := subLive.DeepCopy()
+			subCopy.Spec.Replicas = &zero
+			if _, err := deployments.Update(ctx, subCopy, metav1.UpdateOptions{}); err != nil {
+				return Result{"running", "stopping", "", ""}, err
+			}
+			subordinatesSettled = false
+		} else if subLive.Status.ObservedGeneration < subLive.Generation || subLive.Status.Replicas != 0 {
+			subordinatesSettled = false
+		}
+	}
+
+	if !primarySettled || !subordinatesSettled {
+		return Result{"running", "stopping", "", ""}, nil
+	}
+
+	if t.OCIChart != nil && (len(t.SubordinateDeployments) > 0 || t.Deployment.Labels[appCenterServiceLabel] == "true") {
+		jobs, err := k.Client.BatchV1().Jobs(t.Deployment.Namespace).List(ctx, metav1.ListOptions{LabelSelector: appKey + "=" + t.AppID})
+		if err != nil {
+			return Result{}, err
+		}
+		for _, j := range jobs.Items {
+			if (t.InstallationID == "" || j.Annotations[installationKey] == t.InstallationID) && j.Status.Active > 0 {
+				return Result{"running", "stopping", "", ""}, nil
+			}
+		}
+	}
+
+	return Result{"succeeded", "completed", "", ""}, nil
+}
+
+// restoreResidentSubordinates restores only Chart-resident subordinate workloads
+// (Chart desired replicas > 0) when starting/restarting from 0 replicas.
+// On-demand cold-start GPU workloads (Chart desired replicas == 0) are NEVER scaled up.
+func (k *Kubernetes) restoreResidentSubordinates(ctx context.Context, t Target, operation, station, org string) (bool, error) {
+	if len(t.SubordinateDeployments) == 0 {
+		return false, nil
+	}
+	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
+	scaledAny := false
+	for _, sub := range t.SubordinateDeployments {
+		subDesired := int32(1)
+		if sub.Spec.Replicas != nil {
+			subDesired = *sub.Spec.Replicas
+		}
+		if subDesired <= 0 {
+			continue
+		}
+		subLive, err := deployments.Get(ctx, sub.Name, metav1.GetOptions{})
+		if err != nil {
+			return scaledAny, err
+		}
+		if t.AppCenter && !appCenterSubordinateMatches(t, sub, subLive, "start", operation, station, org) {
+			continue
+		}
+		if subLive.Spec.Replicas == nil || *subLive.Spec.Replicas == 0 {
+			subCopy := subLive.DeepCopy()
+			subCopy.Spec.Replicas = &subDesired
+			if _, err := deployments.Update(ctx, subCopy, metav1.UpdateOptions{}); err != nil {
+				return scaledAny, err
+			}
+			scaledAny = true
+		}
+	}
+	return scaledAny, nil
+}
+
+func (k *Kubernetes) checkResidentSubordinatesReady(ctx context.Context, t Target, action, operation, station, org string) (Result, bool, error) {
+	if len(t.SubordinateDeployments) == 0 {
+		return Result{}, true, nil
+	}
+	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
+	for _, sub := range t.SubordinateDeployments {
+		subLive, err := deployments.Get(ctx, sub.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return failed("CONFLICT", "Protected subordinate workload disappeared"), false, nil
+		}
+		if err != nil {
+			return Result{}, false, err
+		}
+		if t.AppCenter && !appCenterSubordinateMatches(t, sub, subLive, action, operation, station, org) {
+			return failed("CONFLICT", "Protected workload identity or ownership changed"), false, nil
+		}
+		subDesired := int32(1)
+		if sub.Spec.Replicas != nil {
+			subDesired = *sub.Spec.Replicas
+		}
+		if subDesired <= 0 {
+			continue
+		}
+		for _, c := range subLive.Status.Conditions {
+			if c.Type == appsv1.DeploymentProgressing && c.Status == corev1.ConditionFalse && c.Reason == "ProgressDeadlineExceeded" || c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue {
+				return Result{"failed", "starting", "SERVICE_UNAVAILABLE", "Subordinate Deployment failed to become ready"}, false, nil
+			}
+		}
+		if subLive.Status.ObservedGeneration < subLive.Generation ||
+			subLive.Status.Replicas != subDesired ||
+			subLive.Status.UpdatedReplicas != subDesired ||
+			subLive.Status.ReadyReplicas != subDesired ||
+			subLive.Status.AvailableReplicas != subDesired {
+			return Result{}, false, nil
+		}
+	}
+	return Result{}, true, nil
 }
 func (k *Kubernetes) stepAppCenterDelete(ctx context.Context, t Target, operation, station, org string) (Result, error) {
 	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)

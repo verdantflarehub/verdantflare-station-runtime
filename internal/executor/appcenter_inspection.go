@@ -134,30 +134,49 @@ func (k *Kubernetes) InspectAppCenter(ctx context.Context, t Target, action, sta
 			live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == 0
 		isRunning := live.Spec.Replicas != nil && *live.Spec.Replicas > 0 &&
 			live.Status.ObservedGeneration >= live.Generation && live.Status.AvailableReplicas > 0
+		isDesiredActive := live.Spec.Replicas == nil || *live.Spec.Replicas > 0
+		allSubordinatesStopped := true
+		anySubordinateActive := false
+		for _, sub := range t.SubordinateDeployments {
+			subLive, subErr := k.Client.AppsV1().Deployments(sub.Namespace).Get(ctx, sub.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(subErr) {
+				continue
+			}
+			if subErr != nil {
+				return nil, status.Error(codes.Unavailable, "Workload observation unavailable")
+			}
+			subStopped := subLive.Spec.Replicas != nil && *subLive.Spec.Replicas == 0 &&
+				subLive.Status.ObservedGeneration >= subLive.Generation && subLive.Status.Replicas == 0
+			if !subStopped {
+				allSubordinatesStopped = false
+				anySubordinateActive = true
+			}
+		}
 		switch action {
 		case "install":
-			if !isStopped {
+			if !isStopped || !allSubordinatesStopped {
 				return nil, status.Error(codes.FailedPrecondition, "Adoption requires an observed stopped workload")
 			}
 			out.State = "stopped"
 		case "start":
-			if !isStopped {
+			if !isStopped || !allSubordinatesStopped {
 				return nil, status.Error(codes.FailedPrecondition, "Start requires an observed stopped workload")
 			}
 			out.State = "stopped"
 		case "stop":
-			if !isRunning {
+			if !isRunning && !(isStopped && anySubordinateActive) {
 				return nil, status.Error(codes.FailedPrecondition, "Stop requires an observed running workload")
 			}
 			out.State = "running"
 		case "restart", "delete", "upgrade":
-			if !isRunning && !isStopped {
-				return nil, status.Error(codes.FailedPrecondition, "Action requires an observed running or stopped workload")
-			}
-			if isRunning {
-				out.State = "running"
-			} else {
+			if isStopped && allSubordinatesStopped {
 				out.State = "stopped"
+			} else if isRunning || isDesiredActive || anySubordinateActive {
+				out.State = "running"
+			} else if action == "delete" {
+				out.State = "stopped"
+			} else {
+				return nil, status.Error(codes.FailedPrecondition, "Action requires an observed running or stopped workload")
 			}
 		default:
 			return nil, status.Error(codes.FailedPrecondition, "Action has no protected execution support")

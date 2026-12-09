@@ -17,6 +17,10 @@ type forceUpgradeFinisher interface {
 	AbortForceUpgrade(context.Context, Target, string)
 }
 
+type upgradeRollbacker interface {
+	RollbackUpgrade(context.Context, Target, string, string) error
+}
+
 func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operation, station, org string) (Result, error) {
 	if k.Charts == nil {
 		return failed("SERVICE_UNAVAILABLE", "Helm execution is unavailable"), nil
@@ -40,6 +44,20 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		}
 		if action == "install" && !t.AdoptExisting && !sameImages(live, t.Deployment) {
 			return failed("CONFLICT", "Existing workload differs from the fixed Chart target"), nil
+		}
+	}
+	if t.RecoveryBaselineID == "" {
+		for _, sub := range t.SubordinateDeployments {
+			subLive, subErr := deployments.Get(ctx, sub.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(subErr) {
+				continue
+			}
+			if subErr != nil {
+				return Result{}, subErr
+			}
+			if !appCenterSubordinateMatches(t, sub, subLive, action, operation, station, org) {
+				return failed("CONFLICT", "Protected subordinate workload identity or ownership changed"), nil
+			}
 		}
 	}
 	if err := k.dependencies(ctx, t); err != nil {
@@ -90,6 +108,41 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	if !ownedWorkload(live.Annotations, t, station, org) || live.Annotations[hashKey] != hex.EncodeToString(t.Hash[:]) || !sameImages(live, t.Deployment) {
 		return failed("CONFLICT", "Helm workload differs from the fixed application version"), nil
 	}
+	subordinatesReady := true
+	subordinateRolloutFailed := false
+	for _, sub := range t.SubordinateDeployments {
+		subLive, subErr := deployments.Get(ctx, sub.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(subErr) {
+			return failed("CONFLICT", "Helm release exists but a subordinate workload is missing"), nil
+		}
+		if subErr != nil {
+			return Result{}, subErr
+		}
+		if !ownedWorkload(subLive.Annotations, t, station, org) || subLive.Annotations[hashKey] != hex.EncodeToString(t.Hash[:]) || !sameImages(subLive, sub) {
+			return failed("CONFLICT", "Helm subordinate workload differs from the fixed application version"), nil
+		}
+		for _, c := range subLive.Status.Conditions {
+			if (c.Type == appsv1.DeploymentProgressing && c.Status == corev1.ConditionFalse && c.Reason == "ProgressDeadlineExceeded") ||
+				(c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue) {
+				subordinateRolloutFailed = true
+			}
+		}
+		subDesired := int32(1)
+		if subLive.Spec.Replicas != nil {
+			subDesired = *subLive.Spec.Replicas
+		}
+		if subDesired == 0 {
+			if subLive.Status.ObservedGeneration < subLive.Generation || subLive.Status.Replicas != 0 {
+				subordinatesReady = false
+			}
+		} else if subLive.Status.ObservedGeneration < subLive.Generation ||
+			subLive.Status.Replicas != subDesired ||
+			subLive.Status.UpdatedReplicas != subDesired ||
+			subLive.Status.ReadyReplicas != subDesired ||
+			subLive.Status.AvailableReplicas != subDesired {
+			subordinatesReady = false
+		}
+	}
 	for _, wanted := range t.Services {
 		svc, err := k.Client.CoreV1().Services(wanted.Namespace).Get(ctx, wanted.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
@@ -102,23 +155,34 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 			return failed("CONFLICT", "Helm Service ownership differs from the installation"), nil
 		}
 	}
+	primaryRolloutFailed := false
 	for _, c := range live.Status.Conditions {
 		if (c.Type == appsv1.DeploymentProgressing && c.Status == corev1.ConditionFalse && c.Reason == "ProgressDeadlineExceeded") ||
 			(c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue) {
-			if aborter, ok := k.Charts.(forceUpgradeFinisher); ok && t.ForceUpgrade {
-				aborter.AbortForceUpgrade(ctx, t, operation)
-			}
-			return failed("SERVICE_UNAVAILABLE", "Chart workload rollout failed"), nil
+			primaryRolloutFailed = true
 		}
+	}
+	if primaryRolloutFailed || subordinateRolloutFailed {
+		if aborter, ok := k.Charts.(forceUpgradeFinisher); ok && t.ForceUpgrade {
+			aborter.AbortForceUpgrade(ctx, t, operation)
+		}
+		if action == "upgrade" && t.RecoveryBaselineID == "" && !t.AdoptExisting {
+			if rb, ok := k.Charts.(upgradeRollbacker); ok {
+				if rbErr := rb.RollbackUpgrade(ctx, t, station, org); rbErr != nil && ctx.Err() != nil {
+					return Result{}, rbErr
+				}
+			}
+		}
+		return failed("SERVICE_UNAVAILABLE", "Chart workload rollout failed"), nil
 	}
 	desired := int32(1)
 	if live.Spec.Replicas != nil {
 		desired = *live.Spec.Replicas
 	}
-	if desired == 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == 0 {
+	if subordinatesReady && desired == 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == 0 {
 		return Result{"succeeded", "completed", "", ""}, nil
 	}
-	if desired > 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == desired && live.Status.UpdatedReplicas == desired && live.Status.ReadyReplicas == desired && live.Status.AvailableReplicas == desired {
+	if subordinatesReady && desired > 0 && live.Status.ObservedGeneration >= live.Generation && live.Status.Replicas == desired && live.Status.UpdatedReplicas == desired && live.Status.ReadyReplicas == desired && live.Status.AvailableReplicas == desired {
 		if t.ImageUpgrade != nil {
 			finisher, ok := k.Charts.(interface {
 				FinishImageUpgrade(context.Context, Target, string, string) error
@@ -158,10 +222,23 @@ func (k *Kubernetes) stepOCIChartDelete(ctx context.Context, t Target, station, 
 	if changed {
 		return Result{"running", "stopping", "", ""}, nil
 	}
-	if _, err := k.Client.AppsV1().Deployments(t.Deployment.Namespace).Get(ctx, t.Deployment.Name, metav1.GetOptions{}); err == nil {
+	if d, err := k.Client.AppsV1().Deployments(t.Deployment.Namespace).Get(ctx, t.Deployment.Name, metav1.GetOptions{}); err == nil {
+		if d.DeletionTimestamp != nil {
+			return Result{"running", "stopping", "", ""}, nil
+		}
 		return failed("CONFLICT", "Helm release is absent but the workload still exists"), nil
 	} else if !apierrors.IsNotFound(err) {
 		return Result{}, err
+	}
+	for _, sub := range t.SubordinateDeployments {
+		if d, err := k.Client.AppsV1().Deployments(sub.Namespace).Get(ctx, sub.Name, metav1.GetOptions{}); err == nil {
+			if d.DeletionTimestamp != nil {
+				return Result{"running", "stopping", "", ""}, nil
+			}
+			return failed("CONFLICT", "Helm release is absent but a subordinate workload still exists"), nil
+		} else if !apierrors.IsNotFound(err) {
+			return Result{}, err
+		}
 	}
 	for _, wanted := range t.Services {
 		if _, err := k.Client.CoreV1().Services(wanted.Namespace).Get(ctx, wanted.Name, metav1.GetOptions{}); err == nil {

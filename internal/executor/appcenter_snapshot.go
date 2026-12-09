@@ -500,12 +500,14 @@ func buildSnapshotHelmState(appID string, entries []helmSecretEntry) (*snapshotH
 	actDecl, actDeclErr := parseChannelActivityYAML(channelYAML)
 
 	deployments := extractRenderedDeployments(latest.rel.Manifest)
-	var chosenDeploy *string
-	for _, d := range deployments {
-		if strings.Contains(d, appID) {
-			name := d
-			chosenDeploy = &name
-			break
+	chosenDeploy := extractPrimaryRenderedDeployment(latest.rel.Manifest)
+	if chosenDeploy == nil {
+		for _, d := range deployments {
+			if strings.Contains(d, appID) {
+				name := d
+				chosenDeploy = &name
+				break
+			}
 		}
 	}
 	if chosenDeploy == nil && len(deployments) > 0 {
@@ -611,6 +613,33 @@ func extractRenderedDeployments(manifest string) []string {
 		}
 	}
 	return names
+}
+
+func extractPrimaryRenderedDeployment(manifest string) *string {
+	if manifest == "" {
+		return nil
+	}
+	for _, doc := range manifestDocSplitRe.Split(manifest, -1) {
+		km := manifestKindRe.FindStringSubmatch(doc)
+		if len(km) < 2 || km[1] != "Deployment" {
+			continue
+		}
+		meta := manifestMetadataRe.FindStringSubmatch(doc)
+		if len(meta) < 2 || !strings.Contains(meta[1], "verdantflare.ai/appcenter-service") {
+			continue
+		}
+		if !regexp.MustCompile(`(?m)verdantflare\.ai/appcenter-service:\s*["']?true["']?\s*$`).MatchString(meta[1]) {
+			continue
+		}
+		nm := manifestMetaNameRe.FindStringSubmatch(meta[1])
+		if len(nm) >= 2 {
+			name := strings.TrimSpace(nm[1])
+			if name != "" {
+				return &name
+			}
+		}
+	}
+	return nil
 }
 
 func extractStudioDeclarations(rel *decodedHelmRelease) *snapshotStudioDeclarations {

@@ -481,6 +481,7 @@ func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.R
 	if err != nil {
 		return false, err
 	}
+	allAtChartReplicas := true
 	for _, info := range resources {
 		if info.Object == nil {
 			return false, errors.New("Helm manifest resource is empty")
@@ -498,6 +499,16 @@ func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.R
 				return false, err
 			}
 		}
+		if kind == "Deployment" {
+			adjusted, exactReplicas, repErr := alignLifecycleDeploymentReplicas(expected, info.Object)
+			if repErr != nil {
+				return false, fmt.Errorf("Helm resource %s/%s has controlled field drift", kind, info.Name)
+			}
+			expected = adjusted
+			if !exactReplicas {
+				allAtChartReplicas = false
+			}
+		}
 		matches, err := releaseResourceMatches(expected, info.Object, rel, kind)
 		if err != nil {
 			return false, err
@@ -506,7 +517,47 @@ func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.R
 			return false, fmt.Errorf("Helm resource %s/%s has controlled field drift", kind, info.Name)
 		}
 	}
-	return true, nil
+	return allAtChartReplicas, nil
+}
+
+func alignLifecycleDeploymentReplicas(expected, live runtime.Object) (runtime.Object, bool, error) {
+	want, err := runtime.DefaultUnstructuredConverter.ToUnstructured(expected)
+	if err != nil {
+		return nil, false, err
+	}
+	have, err := runtime.DefaultUnstructuredConverter.ToUnstructured(live)
+	if err != nil {
+		return nil, false, err
+	}
+	wantReplicas, wantFound, _ := unstructured.NestedInt64(want, "spec", "replicas")
+	haveReplicas, haveFound, _ := unstructured.NestedInt64(have, "spec", "replicas")
+	if !wantFound {
+		if !haveFound || haveReplicas == 1 {
+			return expected, true, nil
+		}
+		if haveReplicas == 0 {
+			return expected, false, nil
+		}
+		return nil, false, errors.New("installed replicas differ from lifecycle states")
+	}
+	if !haveFound {
+		return nil, false, errors.New("missing live Deployment replicas")
+	}
+	if haveReplicas == wantReplicas {
+		return expected, true, nil
+	}
+	wantLabels, _, _ := unstructured.NestedStringMap(want, "metadata", "labels")
+	wantAnns, _, _ := unstructured.NestedStringMap(want, "metadata", "annotations")
+	isSub := wantLabels[appCenterServiceLabel] == "false" ||
+		(wantLabels[appCenterServiceLabel] != "true" && wantAnns[appCenterServiceLabel] == "false")
+	allowed := haveReplicas == 0 || (isSub && wantReplicas == 0 && haveReplicas == 1)
+	if !allowed {
+		return nil, false, errors.New("installed replicas differ from lifecycle states")
+	}
+	if err := unstructured.SetNestedField(want, haveReplicas, "spec", "replicas"); err != nil {
+		return nil, false, err
+	}
+	return &unstructured.Unstructured{Object: want}, false, nil
 }
 
 func reconciledDeploymentExpectation(expected, live runtime.Object, target *appsv1.Deployment) (runtime.Object, error) {
@@ -799,6 +850,53 @@ func verifyLegacyAdoption(ctx context.Context, cfg *action.Configuration, manife
 	return nil
 }
 
+func (h *HelmLifecycle) RollbackUpgrade(ctx context.Context, t Target, station, org string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.OCIChart == nil || t.Deployment == nil || t.InstallationID == "" {
+		return errors.New("verified upgrade target is incomplete")
+	}
+	cfg, err := h.configuration(t.Deployment.Namespace)
+	if err != nil {
+		return err
+	}
+	current, err := cfg.Releases.Last(t.AppID)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.Namespace != t.Deployment.Namespace || current.Version <= 1 ||
+		!releaseBoundToInstallation(current, t, station, org) || releasePackageDigest(current) != t.OCIChart.PackageDigest {
+		return nil
+	}
+	var prev *release.Release
+	for v := current.Version - 1; v >= 1; v-- {
+		candidate, getErr := cfg.Releases.Get(t.AppID, v)
+		if getErr != nil || candidate == nil || candidate.Info == nil {
+			continue
+		}
+		if candidate.Namespace != t.Deployment.Namespace || candidate.Manifest == "" ||
+			!releaseBoundToInstallation(candidate, t, station, org) {
+			continue
+		}
+		if releasePackageDigest(candidate) == t.OCIChart.PackageDigest {
+			continue
+		}
+		if candidate.Info.Status == release.StatusSuperseded || candidate.Info.Status == release.StatusDeployed {
+			prev = candidate
+			break
+		}
+	}
+	if prev == nil {
+		return errors.New("previous Helm release is not bound to this installation")
+	}
+	rb := action.NewRollback(cfg)
+	rb.Version = prev.Version
+	rb.DisableHooks = true
+	rb.Wait = false
+	return rb.Run(t.AppID)
+}
+
 func (h *HelmLifecycle) Uninstall(ctx context.Context, t Target, station, org string) (bool, error) {
 	cfg, err := h.configuration(t.Deployment.Namespace)
 	if err != nil {
@@ -816,13 +914,19 @@ func (h *HelmLifecycle) Uninstall(ctx context.Context, t Target, station, org st
 	}
 	if current.Info != nil && current.Info.Status == release.StatusUninstalling {
 		if current.Namespace == t.Deployment.Namespace && releaseBoundToInstallation(current, t, station, org) &&
-			releasePackageDigest(current) == t.OCIChart.PackageDigest && freshHelmTransition(current.Info.Deleted.Time) {
+			uninstallPackageAllowed(current, t) && freshHelmTransition(current.Info.Deleted.Time) {
 			return true, nil
 		}
 		return false, fmt.Errorf("Helm release %s is stuck uninstalling; inspect the release before retrying", t.AppID)
 	}
-	if err := requireDeployedRelease(current, t.Deployment.Namespace); err != nil {
-		return false, err
+	if current == nil || current.Namespace != t.Deployment.Namespace || current.Info == nil {
+		return false, errors.New("Helm release is not in the bound namespace")
+	}
+	if current.Info.Status.IsPending() && freshHelmTransition(current.Info.LastDeployed.Time) {
+		return false, fmt.Errorf("Helm release %s is %s; inspect the release before retrying", current.Name, current.Info.Status)
+	}
+	if current.Info.Status != release.StatusDeployed && current.Info.Status != release.StatusFailed && !current.Info.Status.IsPending() {
+		return false, fmt.Errorf("Helm release %s is %s; inspect the release before retrying", current.Name, current.Info.Status)
 	}
 	if current.Manifest == "" {
 		// The old executor recorded an empty release while creating the workload
@@ -833,7 +937,7 @@ func (h *HelmLifecycle) Uninstall(ctx context.Context, t Target, station, org st
 		}
 		return true, nil
 	}
-	if !releaseBoundToInstallation(current, t, station, org) || releasePackageDigest(current) != t.OCIChart.PackageDigest {
+	if !releaseBoundToInstallation(current, t, station, org) || !uninstallPackageAllowed(current, t) {
 		return false, errors.New("Helm release differs from the bound installation")
 	}
 	if err := checkPVCRetention(current.Manifest); err != nil {
@@ -846,6 +950,24 @@ func (h *HelmLifecycle) Uninstall(ctx context.Context, t Target, station, org st
 		return false, err
 	}
 	return true, revokeGPUCaller(ctx, h.Client, t)
+}
+
+func uninstallPackageAllowed(current *release.Release, t Target) bool {
+	if t.OCIChart == nil {
+		return false
+	}
+	pkg := releasePackageDigest(current)
+	if pkg == t.OCIChart.PackageDigest {
+		return true
+	}
+	if !appCenterDigest.MatchString(pkg) || t.Deployment == nil {
+		return false
+	}
+	rendered, err := renderedChartDeployment(current.Manifest, t.Deployment.Name, t.Deployment.Namespace)
+	if err != nil {
+		return false
+	}
+	return sameImages(rendered, t.Deployment) || upgradeImagesAllowed(t.Deployment, rendered)
 }
 
 func checkPVCRetention(manifest string) error {

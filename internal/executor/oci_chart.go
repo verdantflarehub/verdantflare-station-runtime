@@ -130,6 +130,9 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 		// explicit control-plane Deployment from the verified package as well.
 		candidate, candidateErr := buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
 		if candidateErr == nil && candidate.Deployment.Labels[appCenterServiceLabel] == "true" {
+			if base.Hash == candidate.Hash {
+				preserveInstalledReplicaExpectations(&candidate, base)
+			}
 			out = candidate
 		}
 	} else {
@@ -260,6 +263,10 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 			if d.Namespace == "" {
 				d.Namespace = ns
 			}
+			if d.Spec.Replicas == nil {
+				one := int32(1)
+				d.Spec.Replicas = &one
+			}
 			if len(d.Spec.Template.Spec.Containers) == 0 {
 				return Target{}, errors.New("Chart Deployment has no containers")
 			}
@@ -298,12 +305,20 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 		return Target{}, err
 	}
 
+	var subordinates []*appsv1.Deployment
+	for _, d := range deployments {
+		if d.Name != deploy.Name {
+			subordinates = append(subordinates, d)
+		}
+	}
+
 	out := Target{
-		AppID:      appID,
-		Version:    appVersion,
-		Deployment: deploy,
-		Services:   services,
-		OCIChart:   meta,
+		AppID:                  appID,
+		Version:                appVersion,
+		Deployment:             deploy,
+		SubordinateDeployments: subordinates,
+		Services:               services,
+		OCIChart:               meta,
 	}
 	copy(out.Hash[:], hashBytes)
 
@@ -333,10 +348,47 @@ func findBaseTarget(baseTargets map[string]Target, appID, appVersion string) (Ta
 	return best, found
 }
 
+func preserveInstalledReplicaExpectations(dst *Target, installedBase Target) {
+	if dst == nil {
+		return
+	}
+	if dst.Deployment != nil && installedBase.Deployment != nil &&
+		dst.Deployment.Name == installedBase.Deployment.Name && installedBase.Deployment.Spec.Replicas != nil {
+		r := *installedBase.Deployment.Spec.Replicas
+		dst.Deployment.Spec.Replicas = &r
+	}
+	if len(installedBase.SubordinateDeployments) == 0 || len(dst.SubordinateDeployments) == 0 {
+		return
+	}
+	byName := make(map[string]int32, len(installedBase.SubordinateDeployments))
+	for _, sub := range installedBase.SubordinateDeployments {
+		if sub != nil && sub.Spec.Replicas != nil {
+			byName[sub.Name] = *sub.Spec.Replicas
+		}
+	}
+	for _, sub := range dst.SubordinateDeployments {
+		if sub == nil {
+			continue
+		}
+		if r, ok := byName[sub.Name]; ok {
+			val := r
+			sub.Spec.Replicas = &val
+		}
+	}
+}
+
 func cloneTarget(t Target) Target {
 	out := t
 	if t.Deployment != nil {
 		out.Deployment = t.Deployment.DeepCopy()
+	}
+	if len(t.SubordinateDeployments) > 0 {
+		out.SubordinateDeployments = make([]*appsv1.Deployment, len(t.SubordinateDeployments))
+		for i, d := range t.SubordinateDeployments {
+			if d != nil {
+				out.SubordinateDeployments[i] = d.DeepCopy()
+			}
+		}
 	}
 	if len(t.Services) > 0 {
 		out.Services = make([]*corev1.Service, len(t.Services))

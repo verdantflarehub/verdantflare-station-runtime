@@ -169,6 +169,9 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 		}
 		for i := range rows.Items {
 			live := &rows.Items[i]
+			if isSubordinateAppCenterDeployment(live) {
+				continue
+			}
 			a := live.Annotations
 			if a[appKey] != in.AppId || a[ownerKey] != in.StationId || a[orgKey] != in.OrganizationId || a[installationKey] != in.InstallationId || !appCenterDigest.MatchString("sha256:"+a[hashKey]) || guard.WorkloadUid != "" && guard.WorkloadUid != string(live.UID) {
 				continue
@@ -229,6 +232,7 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 	}
 	out := t
 	out.Deployment = expected
+	out.SubordinateDeployments = nil
 	out.Services = nil
 	resources, err := cfg.KubeClient.Build(strings.NewReader(rel.Manifest), false)
 	if err != nil {
@@ -247,11 +251,7 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 			}
 			out.Services = append(out.Services, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: a.GetName(), Namespace: a.GetNamespace()}})
 		}
-		if kind == "Deployment" && info.Namespace == t.Deployment.Namespace && info.Name == t.Deployment.Name {
-			a, _ := meta.Accessor(info.Object)
-			if a == nil || string(a.GetUID()) != t.ExpectedUID {
-				return Target{}, errors.New("installed workload UID changed")
-			}
+		if kind == "Deployment" && info.Namespace == t.Deployment.Namespace {
 			want, err := runtime.DefaultUnstructuredConverter.ToUnstructured(wanted)
 			if err != nil {
 				return Target{}, err
@@ -260,18 +260,52 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 			if err != nil {
 				return Target{}, err
 			}
-			desired, found, _ := unstructured.NestedInt64(want, "spec", "replicas")
-			if !found || desired < 1 {
-				desired = 1
-			}
-			desiredReplica := int32(desired)
-			expected.Spec.Replicas = &desiredReplica
-			observed, found, _ := unstructured.NestedInt64(have, "spec", "replicas")
-			if !found || observed != 0 && observed != desired {
-				return Target{}, errors.New("installed replicas differ from lifecycle states")
-			}
-			if err := unstructured.SetNestedField(want, observed, "spec", "replicas"); err != nil {
-				return Target{}, err
+			if info.Name == t.Deployment.Name {
+				a, _ := meta.Accessor(info.Object)
+				if a == nil || string(a.GetUID()) != t.ExpectedUID {
+					return Target{}, errors.New("installed workload UID changed")
+				}
+				desired, found, _ := unstructured.NestedInt64(want, "spec", "replicas")
+				if !found || desired < 1 {
+					desired = 1
+				}
+				desiredReplica := int32(desired)
+				expected.Spec.Replicas = &desiredReplica
+				observed, found, _ := unstructured.NestedInt64(have, "spec", "replicas")
+				if !found || observed != 0 && observed != desired {
+					return Target{}, errors.New("installed replicas differ from lifecycle states")
+				}
+				if err := unstructured.SetNestedField(want, observed, "spec", "replicas"); err != nil {
+					return Target{}, err
+				}
+			} else {
+				sub, err := renderedChartDeployment(rel.Manifest, info.Name, info.Namespace)
+				if err != nil {
+					return Target{}, err
+				}
+				desired, wantFound, _ := unstructured.NestedInt64(want, "spec", "replicas")
+				if !wantFound {
+					desired = 1
+				}
+				if desired < 0 {
+					return Target{}, errors.New("invalid subordinate workload replicas")
+				}
+				desiredReplica := int32(desired)
+				sub.Spec.Replicas = &desiredReplica
+				out.SubordinateDeployments = append(out.SubordinateDeployments, sub)
+				observed, haveFound, _ := unstructured.NestedInt64(have, "spec", "replicas")
+				if wantFound || haveFound {
+					maxAllowed := desired
+					if maxAllowed == 0 {
+						maxAllowed = 1
+					}
+					if !haveFound || (observed != 0 && observed != maxAllowed) {
+						return Target{}, errors.New("installed replicas differ from lifecycle states")
+					}
+					if err := unstructured.SetNestedField(want, observed, "spec", "replicas"); err != nil {
+						return Target{}, err
+					}
+				}
 			}
 			const key = "station.verdantflare.com/restart-operation"
 			value, found, _ := unstructured.NestedString(have, "spec", "template", "metadata", "annotations", key)
