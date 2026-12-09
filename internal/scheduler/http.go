@@ -140,6 +140,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, receipt)
 	case r.Method == http.MethodPost && path == "/internal/v1/gpu-scheduler/leases/acquire":
+		// Verify X-GPU-Holder-App-Id matches authenticated caller identity (§9.3).
+		if holderHeader := strings.TrimSpace(r.Header.Get("X-GPU-Holder-App-Id")); holderHeader != "" && caller.AppID != "" && holderHeader != caller.AppID {
+			writeMappedError(w, ErrForbiddenCaller)
+			return
+		}
 		var req AcquireRequest
 		if DecodeJSONObject(r.Body, maxBodyBytes, &req) != nil {
 			writeMappedError(w, ErrInvalidRequest)
@@ -422,6 +427,8 @@ func writeMappedError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "CROSS_CARD_HOLD_AND_WAIT_FORBIDDEN", "cannot acquire cross-card lease while holding an un-released source lease")
 	case errors.Is(err, ErrCutoverBlocked):
 		writeJSONError(w, http.StatusConflict, "CUTOVER_BLOCKED", err.Error())
+	case errors.Is(err, ErrAppStopped):
+		writeJSONError(w, http.StatusConflict, "APP_STOPPED", "application is stopped or desired state is unavailable; new GPU leases are blocked")
 	case errors.Is(err, ErrTopologyUnsatisfied):
 		writeJSONError(w, http.StatusUnprocessableEntity, "TOPOLOGY_UNSATISFIABLE", "requested GPU topology cannot be satisfied on node")
 	case errors.Is(err, ErrNodeStateUnknown):

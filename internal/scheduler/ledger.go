@@ -30,6 +30,7 @@ type Service struct {
 	InstanceDir            InstanceDirectory
 	Verifier               NodeVerifier
 	Evictor                ResidencyEvictor
+	StopGate               DesiredStateChecker
 	Hook                   StageHook
 	Now                    func() time.Time
 	residencyIdemStripes   [64]sync.Mutex
@@ -930,6 +931,9 @@ func verifyWriteOnceIdentity(curPod, curCID, curBoot, reqPod, reqCID, reqBoot st
 }
 
 func (s *Service) Acquire(ctx context.Context, caller CallerIdentity, rawReq AcquireRequest) (LeaseDecision, error) {
+	if err := s.checkStopGate(ctx, caller.AppID); err != nil {
+		return LeaseDecision{}, err
+	}
 	return s.acquireInternal(ctx, caller, rawReq, false)
 }
 
