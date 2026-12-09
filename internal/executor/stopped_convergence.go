@@ -206,6 +206,9 @@ func (s *PGStoppedStore) WithAppLock(ctx context.Context, appID string, fn func(
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "runtime-app:"+s.StationID+":"+appID); err != nil {
 		return false, err
 	}
+	if err = reapStaleExecutions(ctx, tx, s.StationID, appID, defaultExecutionTimeout); err != nil {
+		return false, err
+	}
 	var eligible bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM station.app_installations WHERE station_id=$1 AND app_id=$2 AND state='installed' AND desired_state='stopped')
 		AND NOT EXISTS(SELECT 1 FROM station.runtime_app_executions WHERE station_id=$1 AND app_id=$2 AND status='running' AND action<>'stop')`, s.StationID, appID).Scan(&eligible)

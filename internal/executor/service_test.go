@@ -135,3 +135,71 @@ func TestTemplateChangeFailsRecovery(t *testing.T) {
 		t.Fatal(out, e)
 	}
 }
+
+func TestOrphanedExecutionReapedAfterCoreTimeoutOrExpiry(t *testing.T) {
+	p, in := runtimeDB(t)
+	ctx := context.Background()
+	app := target()
+	svc := &Service{Pool: p, StationID: in.StationId, Targets: map[string]Target{"test-app@1.0.0": app}, Driver: &Kubernetes{Client: fake.NewSimpleClientset()}, Timeout: 15 * time.Minute}
+
+	// Insert matching Core app_operations row in status='running'.
+	reqHash := make([]byte, 32)
+	if _, e := p.Exec(ctx, `INSERT INTO station.app_operations(operation_id,request_id,user_id,organization_id,station_id,app_id,app_version,action,status,phase,idempotency_key,request_hash) VALUES($1,'req-1',$2,$3,$4,$5,$6,$7,'running','starting','idemp-key-0001',$8)`,
+		in.OperationId, in.UserId, in.OrganizationId, in.StationId, in.AppId, in.AppVersion, in.Action, reqHash); e != nil {
+		t.Fatal(e)
+	}
+	if out, e := svc.Reconcile(ctx, in); e != nil || out.Status != "running" {
+		t.Fatalf("initial reconcile: %v %v", out, e)
+	}
+
+	// While op1 is genuinely running in Core, a new OperationId MUST still get codes.Aborted!
+	next := &pb.AppRequest{
+		OperationId:    uuid.NewString(),
+		RequestId:      "req-2",
+		UserId:         in.UserId,
+		OrganizationId: in.OrganizationId,
+		StationId:      in.StationId,
+		AppId:          in.AppId,
+		AppVersion:     in.AppVersion,
+		Action:         "delete",
+	}
+	if _, e := svc.Reconcile(ctx, next); status.Code(e) != codes.Aborted {
+		t.Fatalf("expected Aborted while Core operation is active, got %v", e)
+	}
+
+	// Core SweepExpired marks op1 status='failed', error_code='OPERATION_TIMEOUT' at 180s (well before 15m Runtime timeout).
+	if _, e := p.Exec(ctx, `UPDATE station.app_operations SET status='failed',error_code='OPERATION_TIMEOUT',updated_at=now() WHERE operation_id=$1`, in.OperationId); e != nil {
+		t.Fatal(e)
+	}
+
+	// Now next OperationId self-heals the orphaned runtime_app_executions row and is accepted!
+	out, e := svc.Reconcile(ctx, next)
+	if e != nil || out.Status != "running" {
+		t.Fatalf("expected new operation accepted after Core OPERATION_TIMEOUT, got %v %v", out, e)
+	}
+	var oldStatus, oldMsg string
+	if e := p.QueryRow(ctx, `SELECT status,error_message FROM station.runtime_app_executions WHERE operation_id=$1`, in.OperationId).Scan(&oldStatus, &oldMsg); e != nil {
+		t.Fatal(e)
+	}
+	if oldStatus != "failed" || !strings.Contains(oldMsg, "superseded") {
+		t.Fatalf("orphaned execution not reaped cleanly: status=%q msg=%q", oldStatus, oldMsg)
+	}
+
+	// Also verify age-based timeout fallback (>15m) reaps an unlinked running row for a subsequent OperationId.
+	if _, e := p.Exec(ctx, `UPDATE station.runtime_app_executions SET created_at=now()-interval '1 hour' WHERE operation_id=$1`, next.OperationId); e != nil {
+		t.Fatal(e)
+	}
+	third := &pb.AppRequest{
+		OperationId:    uuid.NewString(),
+		RequestId:      "req-3",
+		UserId:         in.UserId,
+		OrganizationId: in.OrganizationId,
+		StationId:      in.StationId,
+		AppId:          in.AppId,
+		AppVersion:     in.AppVersion,
+		Action:         "delete",
+	}
+	if out3, e3 := svc.Reconcile(ctx, third); e3 != nil || out3.Status != "running" {
+		t.Fatalf("expected third operation accepted after age timeout, got %v %v", out3, e3)
+	}
+}

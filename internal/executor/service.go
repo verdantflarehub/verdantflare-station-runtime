@@ -173,6 +173,9 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		}
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
+		if e := reapStaleExecutions(ctx, tx, s.StationID, in.AppId, s.effectiveTimeout()); e != nil {
+			return nil, status.Error(codes.Unavailable, "Runtime state unavailable")
+		}
 		var busy bool
 		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM station.runtime_app_executions WHERE station_id=$1 AND app_id=$2 AND status='running')`, s.StationID, in.AppId).Scan(&busy); e != nil {
 			return nil, status.Error(codes.Unavailable, "Runtime state unavailable")
@@ -201,12 +204,14 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 	if string(targetHash) != string(target.Hash[:]) {
 		return s.finish(ctx, tx, in.OperationId, failed("CONFLICT", "Registered template changed while operation was running"))
 	}
-	timeout := s.Timeout
-	if timeout == 0 {
-		timeout = 15 * time.Minute
-	}
+	timeout := s.effectiveTimeout()
 	if time.Since(created) > timeout {
 		return s.finish(ctx, tx, in.OperationId, failed("SERVICE_UNAVAILABLE", "Runtime operation timed out; inspect workload before retrying"))
+	}
+	if term, termErr := isCoreOperationTerminal(ctx, tx, in.OperationId); termErr != nil {
+		return nil, status.Error(codes.Unavailable, "Runtime state unavailable")
+	} else if term {
+		return s.finish(ctx, tx, in.OperationId, failed("OPERATION_SUPERSEDED", "superseded after operation terminal or timeout"))
 	}
 	if guard == nil {
 		boundTarget.ExpectedUID = in.ExpectedWorkloadUid

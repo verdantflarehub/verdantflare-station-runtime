@@ -228,6 +228,9 @@ func (j *ManagementJournal) reconcile(ctx context.Context, operation, mode, expe
 	if err != nil {
 		return empty, err
 	}
+	if err = reapStaleExecutions(ctx, tx, j.StationID, app, defaultExecutionTimeout); err != nil {
+		return empty, err
+	}
 	var busy bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM station.runtime_app_executions WHERE station_id=$1 AND app_id=$2 AND status='running')`, j.StationID, app).Scan(&busy); err != nil {
 		return empty, err
