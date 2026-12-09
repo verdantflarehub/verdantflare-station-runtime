@@ -695,11 +695,11 @@ func specifiedFieldsEqual(want, have interface{}) bool {
 		}
 		for i, value := range expected {
 			match := -1
-			if named, ok := value.(map[string]interface{}); ok {
-				if name, ok := named["name"].(string); ok {
+			if keyed, ok := value.(map[string]interface{}); ok {
+				if keys := listItemKeys(keyed); len(keys) > 0 {
 					for j, candidate := range actual {
 						item, _ := candidate.(map[string]interface{})
-						if item["name"] == name {
+						if listItemKeysMatch(keys, keyed, item) {
 							match = j
 							break
 						}
@@ -717,9 +717,53 @@ func specifiedFieldsEqual(want, have interface{}) bool {
 			}
 		}
 		return true
+	case string:
+		// The API server omits empty-string fields (e.g. EnvVar.value: ""),
+		// so an absent live value matches a specified empty string.
+		if expected == "" && have == nil {
+			return true
+		}
+		return reflect.DeepEqual(want, have)
 	default:
 		return reflect.DeepEqual(want, have)
 	}
+}
+
+// listItemKeys returns the identity keys used to pair a specified list element
+// with its live counterpart, following Kubernetes list-map semantics:
+// volumeMounts are keyed by mountPath (several mounts may share one volume
+// name), ports by (containerPort, protocol), and other named items by name.
+func listItemKeys(item map[string]interface{}) []string {
+	if _, ok := item["mountPath"]; ok {
+		keys := []string{"mountPath"}
+		if _, ok := item["name"]; ok {
+			keys = append(keys, "name")
+		}
+		return keys
+	}
+	if _, ok := item["containerPort"]; ok {
+		keys := []string{"containerPort"}
+		if _, ok := item["protocol"]; ok {
+			keys = append(keys, "protocol")
+		}
+		return keys
+	}
+	if _, ok := item["name"].(string); ok {
+		return []string{"name"}
+	}
+	return nil
+}
+
+func listItemKeysMatch(keys []string, want, have map[string]interface{}) bool {
+	if have == nil {
+		return false
+	}
+	for _, key := range keys {
+		if !reflect.DeepEqual(want[key], have[key]) {
+			return false
+		}
+	}
+	return true
 }
 
 func verifyLegacyAdoption(ctx context.Context, cfg *action.Configuration, manifest string, t Target, station, org string) error {
