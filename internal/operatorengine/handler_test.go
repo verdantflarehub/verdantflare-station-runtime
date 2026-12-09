@@ -33,6 +33,7 @@ type stubBackend struct {
 	validLeases  map[string]bool
 	jobs         []JobSummary
 	scaleCalls   int
+	lastScopes   []AppScope
 	lastEnv      map[string]string
 	rawLogs      string
 }
@@ -48,22 +49,27 @@ func (b *stubBackend) HasValidLease(_ context.Context, appID, leaseID string) (b
 	return b.validLeases[appID+":"+leaseID], nil
 }
 func (b *stubBackend) GetStatus(_ context.Context, scope AppScope) (StatusSnapshot, error) {
+	b.lastScopes = append(b.lastScopes, scope)
 	return StatusSnapshot{AppID: scope.AppID, Deployment: scope.InferenceDeployment, DesiredReplicas: 0, ReadyReplicas: 0}, nil
 }
-func (b *stubBackend) ListEvents(_ context.Context, _ AppScope, _ int) ([]K8sEvent, error) {
+func (b *stubBackend) ListEvents(_ context.Context, scope AppScope, _ int) ([]K8sEvent, error) {
+	b.lastScopes = append(b.lastScopes, scope)
 	return []K8sEvent{{Reason: "ScaledZero", Message: "idle", Type: "Normal"}}, nil
 }
-func (b *stubBackend) GetLogs(_ context.Context, _ AppScope, _ int) (string, error) {
+func (b *stubBackend) GetLogs(_ context.Context, scope AppScope, _ int) (string, error) {
+	b.lastScopes = append(b.lastScopes, scope)
 	return b.rawLogs, nil
 }
 func (b *stubBackend) ListJobs(_ context.Context, _ AppScope, _ int) ([]JobSummary, error) {
 	return b.jobs, nil
 }
-func (b *stubBackend) ScaleInference(_ context.Context, _ AppScope, _ int32) error {
+func (b *stubBackend) ScaleInference(_ context.Context, scope AppScope, _ int32) error {
 	b.scaleCalls++
+	b.lastScopes = append(b.lastScopes, scope)
 	return nil
 }
 func (b *stubBackend) ReclaimAndScaleZero(_ context.Context, scope AppScope, _ string) (ReclaimResult, error) {
+	b.lastScopes = append(b.lastScopes, scope)
 	return ReclaimResult{AppID: scope.AppID, WorkerSettled: true, ScaledToZero: true}, nil
 }
 func (b *stubBackend) CreateJob(_ context.Context, scope AppScope, jobName string, _ JobTemplate, env map[string]string) (JobSummary, error) {
@@ -235,5 +241,95 @@ func TestOperatorEngineAuthScopeReadWriteAndAdversarialVectors(t *testing.T) {
 	var rec ReclaimResult
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &rec) != nil || !rec.WorkerSettled || !rec.ScaledToZero {
 		t.Fatalf("expected reclaim allowed during stop, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestOperatorEngineWorkloadQueryTargetingAndScopeGuard(t *testing.T) {
+	engines := []string{
+		"video-engine-fasth3",
+		"video-engine-rife",
+		"video-engine-depth",
+		"video-engine-regen2k",
+		"video-engine-singularity",
+	}
+	backend := &stubBackend{
+		scopes: map[string]AppScope{
+			"video-engine-cluster": {
+				AppID:                "video-engine-cluster",
+				Namespace:            "verdantflare-app",
+				ServiceAccount:       "video-engine-cluster",
+				ControlDeployment:    "video-engine-control",
+				InferenceDeployment:  engines[0],
+				InferenceDeployments: engines,
+			},
+		},
+		stopped:     map[string]bool{},
+		validLeases: map[string]bool{"video-engine-cluster:lease-rife": true},
+		rawLogs:     "rife engine ready",
+	}
+	h := &Handler{
+		Auth: stubAuth{callers: map[string]Caller{
+			"tok-vec": {Namespace: "verdantflare-app", ServiceAccount: "video-engine-cluster", AppID: "video-engine-cluster"},
+		}},
+		Backend: backend,
+	}
+	call := func(method, suffix, body string) *httptest.ResponseRecorder {
+		var rdr *bytes.Buffer
+		if body != "" {
+			rdr = bytes.NewBufferString(body)
+		} else {
+			rdr = bytes.NewBuffer(nil)
+		}
+		req := httptest.NewRequest(method, PathPrefix+"video-engine-cluster/"+suffix, rdr)
+		req.Header.Set("Authorization", "Bearer tok-vec")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Out-of-scope workload names (control deployment, foreign engine, multi-param) -> 403 OUT_OF_SCOPE.
+	for _, bad := range []struct{ method, suffix, body string }{
+		{http.MethodGet, "status?workload=video-engine-control", ""},
+		{http.MethodGet, "logs?workload=image-sr-engine", ""},
+		{http.MethodGet, "events?workload=unknown-engine", ""},
+		{http.MethodPost, "warm?workload=video-engine-control", `{"leaseId":"lease-rife"}`},
+		{http.MethodPost, "warm?workload=foreign-engine", `{"leaseId":"lease-rife"}`},
+		{http.MethodPost, "warm?workload=video-engine-rife&workload=video-engine-depth", `{"leaseId":"lease-rife"}`},
+		{http.MethodPost, "reclaim?workload=foreign-engine", `{"leaseId":"lease-rife"}`},
+	} {
+		w := call(bad.method, bad.suffix, bad.body)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "OUT_OF_SCOPE") {
+			t.Fatalf("%s %s expected 403 OUT_OF_SCOPE, got %d %s", bad.method, bad.suffix, w.Code, w.Body.String())
+		}
+	}
+	if backend.scaleCalls != 0 || len(backend.lastScopes) != 0 {
+		t.Fatalf("out-of-scope workload calls must not invoke backend: scaleCalls=%d scopes=%d", backend.scaleCalls, len(backend.lastScopes))
+	}
+
+	// 2. Valid ?workload=video-engine-rife narrows scope to ONLY that single sub-engine across status/warm/reclaim/logs/events.
+	for _, okCase := range []struct{ method, suffix, body string }{
+		{http.MethodGet, "status?workload=video-engine-rife", ""},
+		{http.MethodGet, "logs?workload=video-engine-rife", ""},
+		{http.MethodGet, "events?workload=video-engine-rife", ""},
+		{http.MethodPost, "warm?workload=video-engine-rife", `{"leaseId":"lease-rife"}`},
+		{http.MethodPost, "reclaim?workload=video-engine-rife", `{"leaseId":"lease-rife"}`},
+	} {
+		backend.lastScopes = nil
+		w := call(okCase.method, okCase.suffix, okCase.body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s %s expected 200 OK, got %d %s", okCase.method, okCase.suffix, w.Code, w.Body.String())
+		}
+		if len(backend.lastScopes) != 1 || len(backend.lastScopes[0].InferenceDeployments) != 1 || backend.lastScopes[0].InferenceDeployments[0] != "video-engine-rife" || backend.lastScopes[0].InferenceDeployment != "video-engine-rife" {
+			t.Fatalf("%s %s did not narrow scope to video-engine-rife: %+v", okCase.method, okCase.suffix, backend.lastScopes)
+		}
+	}
+
+	// 3. Omitting ?workload preserves original behavior (all 5 InferenceDeployments).
+	backend.lastScopes = nil
+	if w := call(http.MethodPost, "warm", `{"leaseId":"lease-rife"}`); w.Code != http.StatusOK {
+		t.Fatalf("unfiltered warm expected 200 OK, got %d %s", w.Code, w.Body.String())
+	}
+	if len(backend.lastScopes) != 1 || len(backend.lastScopes[0].InferenceDeployments) != 5 {
+		t.Fatalf("unfiltered warm must preserve all 5 deployments, got %+v", backend.lastScopes)
 	}
 }

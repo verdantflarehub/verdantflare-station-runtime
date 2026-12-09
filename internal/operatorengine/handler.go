@@ -224,7 +224,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case r.Method == http.MethodGet && action == "status" && len(parts) == 2:
-		snap, err := h.Backend.GetStatus(r.Context(), scope)
+		targetScope, ok := resolveWorkloadScope(r, scope)
+		if !ok {
+			writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "requested workload is not in application inference scope")
+			return
+		}
+		snap, err := h.Backend.GetStatus(r.Context(), targetScope)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", err.Error())
 			return
@@ -232,7 +237,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, snap)
 
 	case r.Method == http.MethodGet && action == "events" && len(parts) == 2:
-		events, err := h.Backend.ListEvents(r.Context(), scope, 50)
+		targetScope, ok := resolveWorkloadScope(r, scope)
+		if !ok {
+			writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "requested workload is not in application inference scope")
+			return
+		}
+		events, err := h.Backend.ListEvents(r.Context(), targetScope, 50)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", err.Error())
 			return
@@ -240,7 +250,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": events})
 
 	case r.Method == http.MethodGet && action == "logs" && len(parts) == 2:
-		raw, err := h.Backend.GetLogs(r.Context(), scope, MaxLogBytes)
+		targetScope, ok := resolveWorkloadScope(r, scope)
+		if !ok {
+			writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "requested workload is not in application inference scope")
+			return
+		}
+		raw, err := h.Backend.GetLogs(r.Context(), targetScope, MaxLogBytes)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", err.Error())
 			return
@@ -256,10 +271,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"items": jobs})
 
 	case r.Method == http.MethodPost && action == "warm" && len(parts) == 2:
-		h.handleWarm(w, r, scope, started)
+		targetScope, ok := resolveWorkloadScope(r, scope)
+		if !ok {
+			h.audit(scope.AppID, "warm", r.URL.Query().Get("workload"), "", "OUT_OF_SCOPE", started)
+			writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "requested workload is not in application inference scope")
+			return
+		}
+		h.handleWarm(w, r, targetScope, started)
 
 	case r.Method == http.MethodPost && action == "reclaim" && len(parts) == 2:
-		h.handleReclaim(w, r, scope, started)
+		targetScope, ok := resolveWorkloadScope(r, scope)
+		if !ok {
+			h.audit(scope.AppID, "reclaim", r.URL.Query().Get("workload"), "", "OUT_OF_SCOPE", started)
+			writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "requested workload is not in application inference scope")
+			return
+		}
+		h.handleReclaim(w, r, targetScope, started)
 
 	case r.Method == http.MethodPost && action == "jobs" && len(parts) == 2:
 		h.handleCreateJob(w, r, scope, started)
@@ -272,9 +299,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func resolveWorkloadScope(r *http.Request, scope AppScope) (AppScope, bool) {
+	vals, exists := r.URL.Query()["workload"]
+	if !exists {
+		return scope, true
+	}
+	if len(vals) != 1 {
+		return AppScope{}, false
+	}
+	target := strings.TrimSpace(vals[0])
+	if target == "" {
+		return scope, true
+	}
+	if !slices.Contains(deploymentNames(scope), target) {
+		return AppScope{}, false
+	}
+	narrowed := scope
+	narrowed.InferenceDeployment = target
+	narrowed.InferenceDeployments = []string{target}
+	narrowed.ControlDeployment = ""
+	return narrowed, true
+}
+
 func (h *Handler) handleWarm(w http.ResponseWriter, r *http.Request, scope AppScope, started time.Time) {
+	names := deploymentNames(scope)
+	targetName := scope.InferenceDeployment
+	if targetName == "" && len(names) > 0 {
+		targetName = names[0]
+	}
 	if stopped, err := h.Backend.IsAppStopped(r.Context(), scope.AppID); err != nil || stopped {
-		h.audit(scope.AppID, "warm", scope.InferenceDeployment, "", "APP_STOPPED", started)
+		h.audit(scope.AppID, "warm", targetName, "", "APP_STOPPED", started)
 		writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 		return
 	}
@@ -285,21 +339,21 @@ func (h *Handler) handleWarm(w http.ResponseWriter, r *http.Request, scope AppSc
 	}
 	valid, err := h.Backend.HasValidLease(r.Context(), scope.AppID, req.LeaseID)
 	if err != nil || !valid {
-		h.audit(scope.AppID, "warm", scope.InferenceDeployment, req.LeaseID, "LEASE_REQUIRED", started)
+		h.audit(scope.AppID, "warm", targetName, req.LeaseID, "LEASE_REQUIRED", started)
 		writeErr(w, http.StatusConflict, "LEASE_REQUIRED", "valid :5056 lease owned by this app is required")
 		return
 	}
-	if scope.InferenceDeployment == "" {
+	if len(names) == 0 {
 		writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "app has no registered inference deployment")
 		return
 	}
 	if err := h.Backend.ScaleInference(r.Context(), scope, 1); err != nil {
-		h.audit(scope.AppID, "warm", scope.InferenceDeployment, req.LeaseID, "FAILED", started)
+		h.audit(scope.AppID, "warm", targetName, req.LeaseID, "FAILED", started)
 		writeErr(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "failed to scale inference deployment")
 		return
 	}
-	h.audit(scope.AppID, "warm", scope.InferenceDeployment, req.LeaseID, "OK", started)
-	writeJSON(w, http.StatusOK, map[string]any{"status": "warming", "deployment": scope.InferenceDeployment})
+	h.audit(scope.AppID, "warm", targetName, req.LeaseID, "OK", started)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "warming", "deployment": targetName})
 }
 
 func (h *Handler) handleReclaim(w http.ResponseWriter, r *http.Request, scope AppScope, started time.Time) {

@@ -137,6 +137,12 @@ func deploymentNames(s AppScope) []string {
 	}
 	return nil
 }
+func controlAndInferenceNames(s AppScope) []string {
+	if s.ControlDeployment != "" {
+		return append([]string{s.ControlDeployment}, deploymentNames(s)...)
+	}
+	return deploymentNames(s)
+}
 func (b *KubernetesBackend) deployment(ctx context.Context, s AppScope, name string) (*appsv1.Deployment, error) {
 	d, err := b.Client.AppsV1().Deployments(s.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -148,8 +154,13 @@ func (b *KubernetesBackend) deployment(ctx context.Context, s AppScope, name str
 	return d, nil
 }
 func (b *KubernetesBackend) GetStatus(ctx context.Context, s AppScope) (StatusSnapshot, error) {
-	out := StatusSnapshot{AppID: s.AppID, Deployment: s.InferenceDeployment}
-	for _, name := range deploymentNames(s) {
+	names := deploymentNames(s)
+	primary := s.InferenceDeployment
+	if primary == "" && len(names) > 0 {
+		primary = names[0]
+	}
+	out := StatusSnapshot{AppID: s.AppID, Deployment: primary}
+	for _, name := range names {
 		d, err := b.deployment(ctx, s, name)
 		if err != nil {
 			return out, err
@@ -165,7 +176,7 @@ func (b *KubernetesBackend) GetStatus(ctx context.Context, s AppScope) (StatusSn
 // Verify the controller chain rather than trusting Pod labels shared by tenants.
 func (b *KubernetesBackend) pods(ctx context.Context, s AppScope) ([]corev1.Pod, error) {
 	var out []corev1.Pod
-	for _, name := range append([]string{s.ControlDeployment}, deploymentNames(s)...) {
+	for _, name := range controlAndInferenceNames(s) {
 		d, err := b.deployment(ctx, s, name)
 		if err != nil {
 			return nil, err
@@ -237,7 +248,7 @@ func (b *KubernetesBackend) ListEvents(ctx context.Context, s AppScope, limit in
 	for _, p := range pods {
 		uids[string(p.UID)] = true
 	}
-	for _, n := range append([]string{s.ControlDeployment}, deploymentNames(s)...) {
+	for _, n := range controlAndInferenceNames(s) {
 		d, e := b.deployment(ctx, s, n)
 		if e != nil {
 			return nil, e
@@ -404,7 +415,7 @@ func (b *KubernetesBackend) CreateJob(ctx context.Context, s AppScope, name stri
 		// Reuse only the exact read-only model PVC already registered in this
 		// application's Chart; callers cannot select mounts or claims.
 		found := false
-		for _, name := range append([]string{s.ControlDeployment}, deploymentNames(s)...) {
+		for _, name := range controlAndInferenceNames(s) {
 			d, e := b.deployment(ctx, s, name)
 			if e != nil {
 				return JobSummary{}, e
