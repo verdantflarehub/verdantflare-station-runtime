@@ -23,5 +23,9 @@ func operatorEngineHandler(driver *executor.Kubernetes, pool *pgxpool.Pool, stat
 			return helm.OperatorScope(ctx, backend.Namespace, id, station)
 		}
 	}
+	if gpu != nil {
+		// Operator control planes carry projected SA tokens, not minted Secrets.
+		gpu.ServiceAccountCallers = backend
+	}
 	return &operatorengine.Handler{Auth: backend, Backend: backend, Logger: logger}
 }

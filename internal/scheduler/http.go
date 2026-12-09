@@ -120,12 +120,26 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil && h.Service.DynamicCallers != nil {
 		caller, err = h.Service.DynamicCallers.Authenticate(r.Context(), r.Header.Get("Authorization"))
 	}
+	if err != nil && h.Service.ServiceAccountCallers != nil {
+		caller, err = h.Service.authenticateServiceAccount(r.Context(), r.Header.Get("Authorization"))
+	}
 	if err != nil {
 		writeMappedError(w, err)
 		return
 	}
 
 	path := r.URL.Path
+	if caller.ServiceAccount && path != leasePathPrefix && !strings.HasPrefix(path, leasePathPrefix+"/") {
+		writeMappedError(w, ErrForbiddenCaller)
+		return
+	}
+	// X-GPU-Holder-App-Id is never trusted: a consumer may only name itself (§9.3).
+	if caller.Kind == CallerConsumer && strings.HasPrefix(path, leasePathPrefix) {
+		if holderHeader := strings.TrimSpace(r.Header.Get("X-GPU-Holder-App-Id")); holderHeader != "" && holderHeader != caller.AppID {
+			writeMappedError(w, ErrForbiddenCaller)
+			return
+		}
+	}
 	switch {
 	case r.Method == http.MethodPost && (path == "/internal/v1/gpu-guard/seal" || path == "/internal/v1/gpu-guard/reclaim"):
 		var req GuardRequest
@@ -148,6 +162,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req AcquireRequest
 		if DecodeJSONObject(r.Body, maxBodyBytes, &req) != nil {
 			writeMappedError(w, ErrInvalidRequest)
+			return
+		}
+		if caller.Kind == CallerConsumer && strings.TrimSpace(req.HolderAppID) != "" && strings.TrimSpace(req.HolderAppID) != caller.AppID {
+			writeMappedError(w, ErrForbiddenCaller)
 			return
 		}
 		if runNonce := strings.TrimSpace(r.Header.Get("X-Verdant-Run-Nonce")); runNonce != "" && req.RunNonce == "" {

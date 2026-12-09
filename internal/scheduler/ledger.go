@@ -23,6 +23,8 @@ type Service struct {
 	StationID              string
 	Callers                CallerRegistry
 	DynamicCallers         *DynamicCallerSource
+	ServiceAccountCallers  ServiceAccountAuthenticator
+	saCache                serviceAccountCallers
 	AppGPUQuota            int
 	MaxTelemetryAge        time.Duration
 	CutoverCompleted       bool

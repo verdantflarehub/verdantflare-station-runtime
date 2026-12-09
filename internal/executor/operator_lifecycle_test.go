@@ -710,7 +710,8 @@ func TestTwoDeploymentOperatorFullLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Stop: must scale BOTH primary control plane AND warmed subordinate GPU Deployment to 0, and wait for active Job.
+	// 2. Stop: D2 keeps both workloads serving the active Job, then scales BOTH
+	// primary control plane AND warmed subordinate GPU Deployment to 0.
 	stopOp := uuid.Must(uuid.NewV7()).String()
 	stopTarget := boundTarget("stop", "0.1.1", v1.pkgDigest, obs.WorkloadUid)
 	rawBinding, encErr := encodeAppCenterTarget(stopTarget)
@@ -726,6 +727,21 @@ func TestTwoDeploymentOperatorFullLifecycle(t *testing.T) {
 	if err != nil || res.Status != "running" || res.Phase != "stopping" {
 		t.Fatalf("expected stop poll 1 running/stopping, got %+v err=%v", res, err)
 	}
+	// While the D2 in-flight Job is active, Stop keeps its workloads.
+	for _, name := range []string{"speech-cosyvoice3-control", "speech-cosyvoice3"} {
+		d, _ := fix.client.AppsV1().Deployments(fix.namespace).Get(ctx, name, metav1.GetOptions{})
+		if d.Spec.Replicas != nil && *d.Spec.Replicas == 0 {
+			t.Fatalf("Stop scaled %s to 0 while a D2 Job was still active", name)
+		}
+	}
+	activeJob.Status.Active = 0
+	activeJob.Status.Succeeded = 1
+	_, _ = fix.client.BatchV1().Jobs(fix.namespace).UpdateStatus(ctx, activeJob, metav1.UpdateOptions{})
+
+	res, err = driver.Step(ctx, stopTarget, "stop", stopOp, fix.stationID, fix.orgID)
+	if err != nil || res.Status != "running" || res.Phase != "stopping" {
+		t.Fatalf("expected stop poll 2 running/stopping, got %+v err=%v", res, err)
+	}
 	for _, name := range []string{"speech-cosyvoice3-control", "speech-cosyvoice3"} {
 		d, _ := fix.client.AppsV1().Deployments(fix.namespace).Get(ctx, name, metav1.GetOptions{})
 		if d.Spec.Replicas == nil || *d.Spec.Replicas != 0 {
@@ -734,14 +750,6 @@ func TestTwoDeploymentOperatorFullLifecycle(t *testing.T) {
 	}
 	fix.settleDeployment(t, "speech-cosyvoice3-control")
 	fix.settleDeployment(t, "speech-cosyvoice3")
-	// While D2 in-flight Job is still active, Stop must remain running/stopping.
-	res, err = driver.Step(ctx, stopTarget, "stop", stopOp, fix.stationID, fix.orgID)
-	if err != nil || res.Status != "running" {
-		t.Fatalf("Stop completed while D2 Job was still active: %+v err=%v", res, err)
-	}
-	activeJob.Status.Active = 0
-	activeJob.Status.Succeeded = 1
-	_, _ = fix.client.BatchV1().Jobs(fix.namespace).UpdateStatus(ctx, activeJob, metav1.UpdateOptions{})
 
 	res, err = driver.Step(ctx, stopTarget, "stop", stopOp, fix.stationID, fix.orgID)
 	if err != nil || res.Status != "succeeded" {

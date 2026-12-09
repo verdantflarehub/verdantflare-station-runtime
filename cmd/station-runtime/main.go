@@ -484,6 +484,15 @@ func run() int {
 		logger.Error("listen_failed")
 		return 1
 	}
+	if gpuSvc != nil {
+		// D2: a stop waits for in-flight :5056 leases before scaling to zero.
+		driver.ActiveLeases = gpuSvc.ActiveLeaseCount
+	}
+	if driver.Client != nil {
+		// Resident convergence for Apps desired stopped (independent of SSE).
+		convergence := &executor.StoppedConvergence{Store: &executor.PGStoppedStore{Pool: pool, StationID: station}, Client: driver.Client, StationID: station, Namespace: "verdantflare-app", ActiveLeases: driver.ActiveLeases, Logger: logger}
+		go convergence.Run(ctx)
+	}
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16384))
 	appService := &executor.Service{Pool: pool, StationID: station, Targets: targets, Charts: executor.NewOCIChartSourceFromEnv(), Driver: driver, Releases: &releasebinding.Source{Path: os.Getenv("STATION_PREINSTALLED_RELEASE_REGISTRY")}}
 	pb.RegisterAppRuntimeServer(server, appService)

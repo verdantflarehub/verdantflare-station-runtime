@@ -3,6 +3,7 @@ package operatorengine
 import (
 	"context"
 	"errors"
+	"github.com/verdantflarehub/verdantflare-station-runtime/internal/scheduler"
 	appsv1 "k8s.io/api/apps/v1"
 	authv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -11,6 +12,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktest "k8s.io/client-go/testing"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -101,4 +105,45 @@ func TestJobListDoesNotHideConcurrencyAtPageLimit(t *testing.T) {
 	if err != nil || len(jobs) != 2 {
 		t.Fatal("truncated concurrency inventory")
 	}
+}
+
+// The :5056 GPU scheduler reuses this TokenReview chain for operator callers.
+func TestSchedulerAdmitsOperatorServiceAccountViaTokenReview(t *testing.T) {
+	scope := AppScope{AppID: "image-sr", Namespace: "verdantflare-app", ServiceAccount: "image-sr", InstallationID: "install", ControlDeployment: "image-sr-control"}
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: scope.ControlDeployment, Namespace: scope.Namespace, Labels: map[string]string{"verdantflare.ai/appcenter-service": "true"}, Annotations: map[string]string{scopeLabel: scope.AppID, installationAnnotation: scope.InstallationID}}, Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{ServiceAccountName: scope.ServiceAccount}}}}
+	client := fake.NewSimpleClientset(d)
+	valid := "h.valid.s"
+	client.PrependReactor("create", "tokenreviews", func(a ktest.Action) (bool, runtime.Object, error) {
+		r := a.(ktest.CreateAction).GetObject().(*authv1.TokenReview)
+		if r.Spec.Token != valid {
+			return true, &authv1.TokenReview{}, nil
+		}
+		return true, &authv1.TokenReview{Status: authv1.TokenReviewStatus{Authenticated: true, Audiences: []string{TokenAudience}, User: authv1.UserInfo{Username: "system:serviceaccount:verdantflare-app:image-sr"}}}, nil
+	})
+	b := &KubernetesBackend{Client: client, Namespace: scope.Namespace, Scope: func(context.Context, string) (AppScope, bool, error) { return scope, true, nil }, Installation: func(context.Context, AppScope) (bool, error) { return true, nil }}
+	svc := &scheduler.Service{ServiceAccountCallers: b, StopGate: stoppedGate{}}
+	h := scheduler.Handler{Service: svc}
+	call := func(token, holder string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/gpu-scheduler/leases/acquire", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-GPU-Holder-App-Id", holder)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if w := call("h.forged.s", "image-sr"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated SA token: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(valid, "image-mcp"); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "CALLER_IDENTITY_MISMATCH") {
+		t.Fatalf("forged holder: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(valid, "image-sr"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
+		t.Fatalf("stopped acquire: %d %s", w.Code, w.Body.String())
+	}
+}
+
+type stoppedGate struct{}
+
+func (stoppedGate) CheckDesiredState(context.Context, string) (string, bool, error) {
+	return "stopped", true, nil
 }

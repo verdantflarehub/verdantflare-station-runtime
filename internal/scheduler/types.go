@@ -88,6 +88,9 @@ const (
 type CallerIdentity struct {
 	AppID string     `json:"app_id"`
 	Kind  CallerKind `json:"kind"`
+	// ServiceAccount marks an operator authenticated by a projected
+	// ServiceAccount token; it may only use the lease routes.
+	ServiceAccount bool `json:"-"`
 }
 
 type CallerRegistry map[[32]byte]CallerIdentity

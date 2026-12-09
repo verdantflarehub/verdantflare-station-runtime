@@ -102,6 +102,19 @@ func (b *KubernetesBackend) Authenticate(ctx context.Context, token string) (Cal
 	}
 	return caller, nil
 }
+
+// AuthenticateServiceAccount lets the :5056 GPU scheduler reuse the operator
+// TokenReview + installed ServiceAccount -> app_id identity chain.
+func (b *KubernetesBackend) AuthenticateServiceAccount(ctx context.Context, token string) (string, error) {
+	c, err := b.Authenticate(ctx, token)
+	if err != nil {
+		return "", err
+	}
+	return c.AppID, nil
+}
+
+var _ scheduler.ServiceAccountAuthenticator = (*KubernetesBackend)(nil)
+
 func (b *KubernetesBackend) IsAppStopped(ctx context.Context, appID string) (bool, error) {
 	gate := &scheduler.DBDesiredStateChecker{Pool: b.Pool, StationID: b.StationID}
 	state, known, err := gate.CheckDesiredState(ctx, appID)

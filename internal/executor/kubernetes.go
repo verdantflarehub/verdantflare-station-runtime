@@ -43,6 +43,9 @@ type Kubernetes struct {
 	grokActivityExec    legacyMaintenanceExec
 	chatgptActivityExec legacyMaintenanceExec
 	videoActivityExec   legacyMaintenanceExec
+	// ActiveLeases counts in-flight :5056 GPU leases held by an App. Stop keeps
+	// the workloads serving those leases until they drain (D2).
+	ActiveLeases func(ctx context.Context, appID string) (int, error)
 }
 
 func NewKubernetes(path, contextName string) (*Kubernetes, error) {
@@ -393,6 +396,15 @@ func (k *Kubernetes) Step(ctx context.Context, t Target, action, operation, stat
 func (k *Kubernetes) stepStop(ctx context.Context, t Target, live *appsv1.Deployment, operation, station, org string) (Result, error) {
 	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
 	zero := int32(0)
+	// D2: desired_state=stopped already closes admission and :5056 acquire.
+	// In-flight leased work and active Jobs finish before their workloads are
+	// scaled to 0; the operation keeps reporting stopping until then, and a
+	// Core timeout leaves convergence to the stopped-state reconciler.
+	if t.AppCenter || t.OCIChart != nil {
+		if draining, err := k.stopDraining(ctx, t); err != nil || draining {
+			return Result{"running", "stopping", "", ""}, err
+		}
+	}
 	primarySettled := false
 	if live.Spec.Replicas == nil || *live.Spec.Replicas != 0 {
 		live.Spec.Replicas = &zero
@@ -432,18 +444,47 @@ func (k *Kubernetes) stepStop(ctx context.Context, t Target, live *appsv1.Deploy
 	}
 
 	if t.OCIChart != nil && (len(t.SubordinateDeployments) > 0 || t.Deployment.Labels[appCenterServiceLabel] == "true") {
-		jobs, err := k.Client.BatchV1().Jobs(t.Deployment.Namespace).List(ctx, metav1.ListOptions{LabelSelector: appKey + "=" + t.AppID})
+		active, err := activeJobs(ctx, k.Client, t.Deployment.Namespace, t.AppID, t.InstallationID)
 		if err != nil {
 			return Result{}, err
 		}
-		for _, j := range jobs.Items {
-			if (t.InstallationID == "" || j.Annotations[installationKey] == t.InstallationID) && j.Status.Active > 0 {
-				return Result{"running", "stopping", "", ""}, nil
-			}
+		if active {
+			return Result{"running", "stopping", "", ""}, nil
 		}
 	}
 
 	return Result{"succeeded", "completed", "", ""}, nil
+}
+
+// stopDraining reports whether the App still has in-flight :5056 leases or
+// active operator Jobs that a stop must not interrupt.
+func (k *Kubernetes) stopDraining(ctx context.Context, t Target) (bool, error) {
+	if k.ActiveLeases != nil {
+		n, err := k.ActiveLeases(ctx, t.AppID)
+		if err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+	}
+	if t.OCIChart != nil && (len(t.SubordinateDeployments) > 0 || t.Deployment.Labels[appCenterServiceLabel] == "true") {
+		return activeJobs(ctx, k.Client, t.Deployment.Namespace, t.AppID, t.InstallationID)
+	}
+	return false, nil
+}
+
+func activeJobs(ctx context.Context, client kubernetes.Interface, namespace, appID, installationID string) (bool, error) {
+	jobs, err := client.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{LabelSelector: appKey + "=" + appID})
+	if err != nil {
+		return false, err
+	}
+	for _, j := range jobs.Items {
+		if (installationID == "" || j.Annotations[installationKey] == installationID) && j.Status.Active > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // restoreResidentSubordinates restores only Chart-resident subordinate workloads
