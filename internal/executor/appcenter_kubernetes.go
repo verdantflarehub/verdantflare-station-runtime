@@ -47,6 +47,9 @@ func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operati
 	if t.OCIChart != nil && action == "upgrade" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
 			upgradeImagesAllowed(live, t.Deployment)
+	} else if t.OCIChart != nil && action == "delete" {
+		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
+			(sameImages(live, t.Deployment) || upgradeImagesAllowed(t.Deployment, live))
 	}
 	if (live.DeletionTimestamp != nil && action != "delete") || !ownedWorkload(live.Annotations, t, station, org) || !compatible {
 		return false
@@ -131,7 +134,8 @@ func (k *Kubernetes) CheckAppCenter(ctx context.Context, t Target, action, opera
 	conflict := status.Error(codes.FailedPrecondition, "Protected workload identity or ownership changed")
 	if !t.AppCenter || (t.InstallationID == "" && !(first && action == "install")) || t.Deployment == nil ||
 		(action != "install" && action != "upgrade" && action != "start" && action != "stop" && action != "restart" && action != "delete") ||
-		((action == "upgrade" || action == "start" || action == "stop" || action == "restart" || action == "delete") && t.ExpectedUID == "") {
+		((action == "upgrade" || action == "start" || action == "stop" || action == "restart" || (action == "delete" && !t.AbsentDelete)) && t.ExpectedUID == "") ||
+		(t.AbsentDelete && (action != "delete" || t.ExpectedUID != "")) {
 		return conflict
 	}
 	if t.RecoveryBaselineID != "" {
@@ -153,12 +157,12 @@ func (k *Kubernetes) CheckAppCenter(ctx context.Context, t Target, action, opera
 	}
 	live, err := k.Client.AppsV1().Deployments(t.Deployment.Namespace).Get(ctx, t.Deployment.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		if action != "install" && !(action == "delete" && !first) {
+		if action != "install" && !(action == "delete" && (!first || t.AbsentDelete)) {
 			return conflict
 		}
 	} else if err != nil {
 		return status.Error(codes.Unavailable, "Protected workload observation unavailable")
-	} else if (first && action == "install") || (first && action == "delete" && live.DeletionTimestamp != nil) || !appCenterWorkloadMatches(t, live, action, operation, station, org) {
+	} else if (first && action == "install") || (action == "delete" && t.AbsentDelete) || (first && action == "delete" && live.DeletionTimestamp != nil) || !appCenterWorkloadMatches(t, live, action, operation, station, org) {
 		return conflict
 	}
 	for _, wanted := range t.Services {

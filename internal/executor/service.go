@@ -102,7 +102,10 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 			var resolveErr error
 			bases, resolveErr = s.protectedBases(ctx, in, guard)
 			if resolveErr != nil {
-				return nil, status.Error(codes.FailedPrecondition, "Recovery base unavailable")
+				if !(in.Action == "delete" && (guard.SchemaVersion == 1 || guard.SchemaVersion == appCenterAbsentDeleteProtocol) && s.Charts != nil && !registered) {
+					return nil, status.Error(codes.FailedPrecondition, "Recovery base unavailable")
+				}
+				bases = s.Targets
 			}
 		}
 	}
@@ -115,7 +118,7 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 			return nil, e
 		}
 	}
-	needsOCI := guard != nil && (len(savedBinding) > 0 || guard.SchemaVersion >= 2 || !registeredBase || (s.Charts != nil && (!targetExists || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest)))
+	needsOCI := guard != nil && (len(savedBinding) > 0 || (guard.SchemaVersion >= 2 && guard.SchemaVersion != appCenterAbsentDeleteProtocol) || !registeredBase || (s.Charts != nil && (!targetExists || "sha256:"+hex.EncodeToString(target.Hash[:]) != guard.TemplateDigest)))
 	if needsOCI {
 		if s.Charts == nil {
 			return nil, status.Error(codes.Unavailable, "Fixed OCI source unavailable; retry original operation")

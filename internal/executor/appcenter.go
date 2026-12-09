@@ -52,6 +52,10 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 			g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
 			return invalid
 		}
+	} else if g.SchemaVersion == appCenterAbsentDeleteProtocol {
+		if g.ForceBasisOperationId != "" || g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
+			return invalid
+		}
 	} else if g.ForceBasisOperationId != "" {
 		return invalid
 	} else if g.SchemaVersion >= 3 {
@@ -61,7 +65,7 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 	} else if g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
 		return invalid
 	}
-	if c.Action == "install" && g.SchemaVersion == 1 {
+	if (c.Action == "install" && g.SchemaVersion == 1) || (c.Action == "delete" && g.SchemaVersion == appCenterAbsentDeleteProtocol) {
 		if g.WorkloadUid != "" {
 			return invalid
 		}
@@ -79,6 +83,10 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 // that predate it reject the version instead of running an ordinary upgrade.
 const appCenterForceUpgradeProtocol = 5
 
+// Version 6 is an idempotent delete when the bound workload is already absent
+// (for example, cleaning up an incomplete/failed installation record).
+const appCenterAbsentDeleteProtocol = 6
+
 // Version 2 fences same-version recovery against rollback to an executor that
 // predates the live-image version floor. Other commands retain protocol 1.
 func appCenterProtocolSupported(version uint32, action string) bool {
@@ -91,6 +99,8 @@ func appCenterProtocolSupported(version uint32, action string) bool {
 		return action == "install"
 	case appCenterForceUpgradeProtocol:
 		return action == "upgrade"
+	case appCenterAbsentDeleteProtocol:
+		return action == "delete"
 	default:
 		return false
 	}
@@ -104,7 +114,7 @@ func appCenterOperationHash(in *pb.AppCenterRequest) [32]byte {
 }
 
 func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) (Target, error) {
-	if guard.SchemaVersion >= 2 && t.OCIChart == nil {
+	if guard.SchemaVersion >= 2 && guard.SchemaVersion != appCenterAbsentDeleteProtocol && t.OCIChart == nil {
 		return Target{}, status.Error(codes.FailedPrecondition, "Recovery requires a verified OCI release")
 	}
 	if guard.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:]) {
@@ -113,6 +123,7 @@ func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) 
 	// Ownership is mandatory even for templates without injected environment.
 	t.AppCenter, t.InstallationID, t.ExpectedUID = true, in.InstallationId, guard.WorkloadUid
 	t.AdoptExisting = guard.SchemaVersion == 4
+	t.AbsentDelete = guard.SchemaVersion == appCenterAbsentDeleteProtocol
 	t.RecoveryBaselineID, t.RecoveryBaselineDigest = guard.RecoveryBaselineId, guard.RecoveryBaselineDigest
 	if guard.SchemaVersion == appCenterForceUpgradeProtocol {
 		t.ForceUpgrade, t.ForceBasisOperationID = true, guard.ForceBasisOperationId

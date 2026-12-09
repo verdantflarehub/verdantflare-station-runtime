@@ -23,7 +23,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		!validName(in.AppId) || !versionPattern.MatchString(in.AppVersion) || len(in.AppVersion) > 64 || !appCenterDigest.MatchString(in.TemplateDigest) {
 		return nil, invalid
 	}
-	if in.SchemaVersion >= 3 && in.SchemaVersion != appCenterForceUpgradeProtocol {
+	if in.SchemaVersion >= 3 && in.SchemaVersion != appCenterForceUpgradeProtocol && in.SchemaVersion != appCenterAbsentDeleteProtocol {
 		if !validName(in.RecoveryBaselineId) || !appCenterDigest.MatchString(in.RecoveryBaselineDigest) {
 			return nil, invalid
 		}
@@ -56,7 +56,10 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		var err error
 		bases, err = s.protectedBases(ctx, &pb.AppRequest{AppId: in.AppId, AppVersion: in.AppVersion, InstallationId: in.InstallationId, StationId: in.StationId, OrganizationId: in.OrganizationId, Action: in.Action}, &pb.AppCenterGuard{SchemaVersion: in.SchemaVersion, TemplateDigest: in.TemplateDigest, RecoveryBaselineId: in.RecoveryBaselineId, RecoveryBaselineDigest: in.RecoveryBaselineDigest})
 		if err != nil {
-			return nil, status.Error(codes.FailedPrecondition, "Protected installation base unavailable")
+			if !(in.Action == "delete" && (in.SchemaVersion == 1 || in.SchemaVersion == appCenterAbsentDeleteProtocol) && s.Charts != nil && !registeredBase) {
+				return nil, status.Error(codes.FailedPrecondition, "Protected installation base unavailable")
+			}
+			bases = s.Targets
 		}
 	}
 	manifest := ""
@@ -74,14 +77,14 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		manifest = b.Adoption.ManifestDigest
 	}
 	t, exists := bases[in.AppId+"@"+in.AppVersion]
-	if s.Charts != nil && (!exists || in.SchemaVersion >= 2 || !registeredBase || in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:])) {
+	if s.Charts != nil && (!exists || (in.SchemaVersion >= 2 && in.SchemaVersion != appCenterAbsentDeleteProtocol) || !registeredBase || in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:])) {
 		if ociTarget, ok := s.Charts.resolve(ctx, bases, in.AppId, in.AppVersion, manifest, in.TemplateDigest, in.SchemaVersion == 4); ok {
 			t, exists = ociTarget, true
 		}
 	}
 	if !exists || t.Deployment == nil || t.AppID != in.AppId || t.Version != in.AppVersion ||
 		in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:]) || !validInstallationBindings(t) ||
-		t.DiskBytes > 0 || len(t.Models) > 0 || (in.SchemaVersion >= 2 && t.OCIChart == nil) {
+		t.DiskBytes > 0 || len(t.Models) > 0 || (in.SchemaVersion >= 2 && in.SchemaVersion != appCenterAbsentDeleteProtocol && t.OCIChart == nil) {
 		return nil, status.Error(codes.FailedPrecondition, "Protected execution template or preparation support unavailable")
 	}
 	if in.InstallationId != "" {
@@ -93,6 +96,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	}
 	t.AppCenter, t.InstallationID = true, in.InstallationId
 	t.AdoptExisting = in.SchemaVersion == 4
+	t.AbsentDelete = in.SchemaVersion == appCenterAbsentDeleteProtocol
 	t.RecoveryBaselineID, t.RecoveryBaselineDigest = in.RecoveryBaselineId, in.RecoveryBaselineDigest
 	inspector, ok := s.Driver.(AppCenterInspector)
 	if !ok {
@@ -112,14 +116,14 @@ func (k *Kubernetes) InspectAppCenter(ctx context.Context, t Target, action, sta
 	out := &pb.AppCenterObservation{SchemaVersion: 1, TemplateDigest: "sha256:" + hex.EncodeToString(t.Hash[:]), Namespace: t.Deployment.Namespace, WorkloadName: t.Deployment.Name}
 	live, err := k.Client.AppsV1().Deployments(out.Namespace).Get(ctx, out.WorkloadName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		if action != "install" || t.AdoptExisting {
+		if !(action == "install" && !t.AdoptExisting) && !(action == "delete" && t.AbsentDelete) {
 			return nil, status.Error(codes.FailedPrecondition, "Installed workload is missing")
 		}
 		out.State = "absent"
 	} else if err != nil {
 		return nil, status.Error(codes.Unavailable, "Workload observation unavailable")
 	} else {
-		if action == "install" && !t.AdoptExisting {
+		if (action == "install" && !t.AdoptExisting) || (action == "delete" && t.AbsentDelete) {
 			return nil, status.Error(codes.FailedPrecondition, "Install requires an absent workload")
 		}
 		id, e := uuid.Parse(string(live.UID))

@@ -305,3 +305,71 @@ func TestAppCenterKubernetesStopAndRestart(t *testing.T) {
 		t.Fatal("PVC was not retained on delete", err)
 	}
 }
+
+func TestAppCenterAbsentDeleteAndOCIDriftDelete(t *testing.T) {
+	ctx := context.Background()
+	r, app := protectedFixture()
+	r.Command.Action = "delete"
+	r.Guard.SchemaVersion = appCenterAbsentDeleteProtocol
+	r.Guard.WorkloadUid = ""
+	if err := validateAppCenterRequest(r); err != nil {
+		t.Fatalf("expected protocol 6 absent delete to validate, got %v", err)
+	}
+	withUID := proto.Clone(r).(*pb.AppCenterRequest)
+	withUID.Guard.WorkloadUid = uuid.NewString()
+	if status.Code(validateAppCenterRequest(withUID)) != codes.InvalidArgument {
+		t.Fatal("protocol 6 absent delete must reject non-empty workloadUid")
+	}
+
+	bound, err := bindAppCenterTarget(app, r.Command, r.Guard)
+	if err != nil || !bound.AbsentDelete {
+		t.Fatalf("bindAppCenterTarget failed: %v", err)
+	}
+	emptyClient := fake.NewSimpleClientset()
+	svc := &Service{StationID: r.Command.StationId, Targets: map[string]Target{app.AppID + "@" + app.Version: app}, Driver: &Kubernetes{Client: emptyClient}}
+	obs, err := svc.InspectBound(ctx, &pb.AppCenterInspection{
+		SchemaVersion:  appCenterAbsentDeleteProtocol,
+		UserId:         r.Command.UserId,
+		OrganizationId: r.Command.OrganizationId,
+		StationId:      r.Command.StationId,
+		AppId:          app.AppID,
+		AppVersion:     app.Version,
+		Action:         "delete",
+		InstallationId: r.Command.InstallationId,
+		TemplateDigest: r.Guard.TemplateDigest,
+	})
+	if err != nil || obs.State != "absent" || obs.WorkloadUid != "" || obs.SchemaVersion != appCenterAbsentDeleteProtocol {
+		t.Fatalf("unexpected protocol 6 inspection: %+v err=%v", obs, err)
+	}
+	res, err := (&Kubernetes{Client: emptyClient}).Step(ctx, bound, "delete", r.Command.OperationId, r.Command.StationId, r.Command.OrganizationId)
+	if err != nil || res.Status != "succeeded" {
+		t.Fatalf("expected absent delete to succeed idempotently, got %+v err=%v", res, err)
+	}
+
+	// Verify OCI delete permits forward image drift (e.g. 0.1.3 -> 0.1.4) when ownership and UID match.
+	ociApp := app
+	ociApp.OCIChart = &OCIChartMeta{ChartName: app.AppID, ChartVersion: "0.1.4", AppVersion: "0.1.3", PackageDigest: r.Guard.TemplateDigest}
+	ociApp.Deployment = app.Deployment.DeepCopy()
+	ociApp.Deployment.Spec.Template.Spec.Containers[0].Image = "registry.example/wod/verdantflare-app:video-minimax-h3-fasth3-v0.1.3"
+	ociReq := proto.Clone(r).(*pb.AppCenterRequest)
+	ociReq.Guard.SchemaVersion = 1
+	ociReq.Guard.WorkloadUid = uuid.NewString()
+	ociBound, err := bindAppCenterTarget(ociApp, ociReq.Command, ociReq.Guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := ociBound.Deployment.DeepCopy()
+	live.UID = types.UID(ociReq.Guard.WorkloadUid)
+	live.Spec.Template.Spec.Containers[0].Image = "registry.example/wod/verdantflare-app:video-minimax-h3-fasth3-v0.1.4"
+	mark(&live.ObjectMeta, ociBound, ociReq.Command.StationId, ociReq.Command.OrganizationId)
+	driftClient := fake.NewSimpleClientset(live)
+	if err := (&Kubernetes{Client: driftClient}).CheckAppCenter(ctx, ociBound, "delete", ociReq.Command.OperationId, ociReq.Command.StationId, ociReq.Command.OrganizationId, true); err != nil {
+		t.Fatalf("expected OCI delete with forward image drift to pass CheckAppCenter, got %v", err)
+	}
+	// Unrelated image family must still be rejected on delete.
+	live.Spec.Template.Spec.Containers[0].Image = "registry.example/wod/other-app:other-v0.1.4"
+	driftClient = fake.NewSimpleClientset(live)
+	if err := (&Kubernetes{Client: driftClient}).CheckAppCenter(ctx, ociBound, "delete", ociReq.Command.OperationId, ociReq.Command.StationId, ociReq.Command.OrganizationId, true); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected unrelated image family to fail CheckAppCenter on delete, got %v", err)
+	}
+}
