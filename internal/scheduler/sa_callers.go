@@ -89,8 +89,8 @@ func (s *Service) ActiveLeaseCount(ctx context.Context, appID string) (int, erro
 	err := s.Pool.QueryRow(ctx, `
 		SELECT count(*) FROM station.gpu_resource_leases
 		 WHERE station_id = $1 AND holder_app_id = $2
-		   AND state IN ('leased', 'running', 'legacy_acquired', 'releasing', 'reclaiming', 'reconciling')
-		   AND expires_at > now()
-	`, s.StationID, appID).Scan(&n)
+		   AND state IN ('leased', 'running', 'legacy_acquired', 'reconciling')
+		   AND expires_at > $3
+	`, s.StationID, appID, s.now()).Scan(&n)
 	return n, err
 }

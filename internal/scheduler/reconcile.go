@@ -2299,22 +2299,10 @@ func (s *Service) BindTarget(ctx context.Context, caller CallerIdentity, leaseID
 			if !fit.ImmediateFit {
 				return LeaseDecision{}, ErrTopologyUnsatisfied
 			}
-			if c.MinFencingToken+1 > newFence {
-				newFence = c.MinFencingToken + 1
-			}
 		}
-		for _, g := range actualGPUs {
-			c := cardByUUID[g]
-			if newFence > c.MinFencingToken {
-				c.MinFencingToken = newFence
-				if _, err := tx.Exec(ctx, `
-					UPDATE station.gpu_physical_cards
-					   SET min_fencing_token = $4, updated_at = now()
-					 WHERE station_id = $1 AND node_uid = $2 AND gpu_uuid = $3
-				`, s.StationID, nodeUID, g, newFence); err != nil {
-					return LeaseDecision{}, err
-				}
-			}
+		newFence, err = issueFence(ctx, tx, s.StationID)
+		if err != nil {
+			return LeaseDecision{}, err
 		}
 	}
 
@@ -2906,7 +2894,10 @@ func (s *Service) markLeaseNodeUnknownOrQuarantined(
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE station.gpu_resource_leases
-		   SET state = $3, blocking_reason = $4, version = version + 1, updated_at = now()
+		   SET state = $3, blocking_reason = $4, version = version + 1, updated_at = now(),
+		       response_cache = CASE WHEN $4 = 'worker_still_holding_vram'
+		                             THEN response_cache || '{"release_requested":true}'::jsonb
+		                             ELSE response_cache END
 		 WHERE station_id = $1 AND lease_id = $2
 	`, s.StationID, leaseID, toState, strings.ToLower(reason)); err != nil {
 		return err
@@ -3245,11 +3236,27 @@ func (s *Service) ReportNodeTelemetry(ctx context.Context, caller CallerIdentity
 		existingByUUID[existingCards[i].GPUUUID] = &existingCards[i]
 	}
 
-	var reconcilingLeases int
-	_ = tx.QueryRow(ctx, `
-		SELECT count(*)::int FROM station.gpu_resource_leases
+	nodeWideReconciling := false
+	reconcilingByCard := map[string]bool{}
+	recRows, recErr := tx.Query(ctx, `
+		SELECT gpu_uuids FROM station.gpu_resource_leases
 		 WHERE station_id = $1 AND node_uid = $2 AND state = 'reconciling'
-	`, s.StationID, rep.NodeUID).Scan(&reconcilingLeases)
+	`, s.StationID, rep.NodeUID)
+	if recErr == nil {
+		for recRows.Next() {
+			var gpus []string
+			if recRows.Scan(&gpus) == nil {
+				if len(gpus) == 0 {
+					nodeWideReconciling = true
+				} else {
+					for _, g := range gpus {
+						reconcilingByCard[g] = true
+					}
+				}
+			}
+		}
+		recRows.Close()
+	}
 
 	for _, sample := range sortedSamples {
 		sample.GPUUUID = strings.TrimSpace(sample.GPUUUID)
@@ -3292,7 +3299,7 @@ func (s *Service) ReportNodeTelemetry(ctx context.Context, caller CallerIdentity
 			if nextReason == "" {
 				nextReason = "TELEMETRY_UNHEALTHY"
 			}
-		} else if reconcilingLeases > 0 {
+		} else if nodeWideReconciling || reconcilingByCard[sample.GPUUUID] {
 			nextState = "reconciling"
 			nextReason = "PENDING_LEASE_RECONCILIATION"
 		}
@@ -3689,11 +3696,12 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 		if r.ResidencyState == "zero_vram_standby" || r.ResidencyState == "quarantined" || r.PodUID == "" || s.Verifier == nil {
 			continue
 		}
+		k8sLive := obs.LivePodUIDs != nil && (obs.LivePodUIDs[r.PodUID] || obs.LivePodUIDs[normPodUID(r.PodUID)])
 		absent, live := residencyPodAbsent(cardsSnap, r, now, s.maxTelemetryAge())
-		if live {
+		if live || k8sLive {
 			continue
 		}
-		if !(absent || (obs.LivePodUIDs != nil && !obs.LivePodUIDs[r.PodUID])) {
+		if !(absent || (obs.LivePodUIDs != nil && !k8sLive)) {
 			continue
 		}
 		result, verifyErr := s.Verifier.VerifyTerminated(ctx, VerifyTerminatedRequest{NodeUID: r.NodeUID, GPUUUID: r.GPUUUID, PodUID: r.PodUID, ContainerID: r.ContainerID, BootID: r.BootID, Mode: "container_exited"})
@@ -3956,9 +3964,13 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 				quarantineLeak: l.PeakBudgetMiB,
 			})
 		case allVerified:
+			terminal := "expired"
+			if l.ResponseCache["release_requested"] == true || l.BlockingReason == "worker_still_holding_vram" {
+				terminal = "released"
+			}
 			outcomes = append(outcomes, leaseOutcome{
 				lease:            l,
-				targetState:      "expired",
+				targetState:      terminal,
 				reason:           "RECONCILED_TERMINATED",
 				bumpFence:        true,
 				revokeAcked:      revokeAcked,
@@ -4076,11 +4088,11 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 					cards[i].QuarantinedMiB += out.quarantineLeak
 				}
 				cleanedAttr := cards[i].AttributedProcesses
-				if out.targetState == "expired" {
+				if out.targetState == "expired" || out.targetState == "released" {
 					cleanedAttr = filterOutHolderProcesses(cards[i].AttributedProcesses, out.lease.PodUID, out.lease.ContainerID)
 				}
 				attrRaw, _ := json.Marshal(cleanedAttr)
-				if out.targetState == "expired" && out.verifiedFreeByID != nil {
+				if (out.targetState == "expired" || out.targetState == "released") && out.verifiedFreeByID != nil {
 					if freeMiB, okFree := out.verifiedFreeByID[cards[i].GPUUUID]; okFree && freeMiB > 0 {
 						cards[i].MeasuredFreeVRAMMiB = freeMiB
 						usedMiB := cards[i].TotalVRAMMiB - freeMiB
@@ -4141,7 +4153,7 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			continue
 		}
 		_, live := residencyPodAbsent(cards, r, s.now(), s.maxTelemetryAge())
-		if live {
+		if live || (obs.LivePodUIDs != nil && (obs.LivePodUIDs[r.PodUID] || obs.LivePodUIDs[normPodUID(r.PodUID)])) {
 			continue
 		}
 		var boot, pod, cid, state string
@@ -5399,6 +5411,11 @@ func residencyPodAbsent(cards []cardLockState, r residencyRow, now time.Time, ma
 		}
 		for _, p := range c.ActiveGPUPods {
 			if normPodUID(p.PodUID) == normPodUID(r.PodUID) && r.PodUID != "" {
+				return false, true
+			}
+		}
+		for _, ap := range c.AttributedProcesses {
+			if normPodUID(ap.PodUID) == normPodUID(r.PodUID) && r.PodUID != "" {
 				return false, true
 			}
 		}

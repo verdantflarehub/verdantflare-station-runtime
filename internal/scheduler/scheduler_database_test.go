@@ -2242,6 +2242,10 @@ func TestP1bColdStartBindTargetWarmProofAndAbortUnstarted(t *testing.T) {
 		t.Fatalf("expected GPU-0000 waiter promoted after moss rebound to GPU-0001, got %d %+v", code, waiterNow)
 	}
 
+	if waiterFence := int64(waiterNow["fencing_token"].(float64)); boundFence <= mossFence || waiterFence <= boundFence {
+		t.Fatalf("expected increasing grant, rebind and promoted grant tokens, got %d, %d, %d", mossFence, boundFence, waiterFence)
+	}
+
 	// 2. Cold-start BindTarget onto now-occupied GPU-0000 (by exclusive h3) MUST fail 422 TOPOLOGY_UNSATISFIABLE!
 	code, acq2 := doReq(imgTok, http.MethodPost, "/internal/v1/gpu-scheduler/leases/acquire", AcquireRequest{
 		IdempotencyKey:    "p1b-cold-face-1",
@@ -3578,4 +3582,38 @@ func TestUnboundLeaseFiveGateConvergenceAndBindDeadlineDB(t *testing.T) {
 		t.Fatalf("expected active bound lease on GPU-0000 preserved in reclaiming, got %+v (%v)", boundFinal, err)
 	}
 	verifyAllCardHashChains(t, ctx, fix.pool, fix.stationID)
+}
+
+func TestExplicitReleaseDrainsResidentWorker(t *testing.T) {
+	fix := setupSchedulerDB(t)
+	ctx := context.Background()
+	caller := CallerIdentity{AppID: "app-image", Kind: CallerConsumer}
+	lease, err := fix.svc.Acquire(ctx, caller, AcquireRequest{IdempotencyKey: "resident-acquire", ConsumerKind: "moss-image", AttemptID: "resident-attempt", CandidateGPUUUIDs: []string{"GPU-0000"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := uuid.NewString()
+	bound, err := fix.svc.BindTarget(ctx, caller, lease.LeaseID, BindTargetRequest{IdempotencyKey: "resident-bind", FencingToken: lease.FencingToken, PodUID: pod, ContainerID: "containerd://" + strings.Repeat("d", 64), BootID: "boot-node-5090-1", ActualGPUUUIDs: []string{"GPU-0000"}})
+	if err != nil || bound.State != "running" {
+		t.Fatalf("bind: %+v %v", bound, err)
+	}
+	fix.verifier.defRes = VerifyTerminatedResult{}
+	_, err = fix.svc.Release(ctx, caller, lease.LeaseID, ReleaseRequest{IdempotencyKey: "resident-release", FencingToken: bound.FencingToken, WorkerSettled: true})
+	if !errors.Is(err, ErrReclaimQuarantined) {
+		t.Fatalf("resident release: %v", err)
+	}
+	if err := fix.svc.ReconcileRestart(ctx, RestartObservation{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := fix.svc.ActiveLeaseCount(ctx, caller.AppID); err != nil || n != 0 {
+		t.Fatalf("drain still blocked: %d %v", n, err)
+	}
+	fix.verifier.defRes = VerifyTerminatedResult{Verified: true, ContainerExited: true, TombstoneFound: true}
+	if err := fix.svc.ReconcileRestart(ctx, RestartObservation{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fix.svc.GetLease(ctx, caller, lease.LeaseID)
+	if err != nil || got.State != "released" {
+		t.Fatalf("after worker termination: %+v %v", got, err)
+	}
 }

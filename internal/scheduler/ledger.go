@@ -414,7 +414,30 @@ type activeLeaseRow struct {
 }
 
 func lockCardsForUpdate(ctx context.Context, tx pgx.Tx, stationID, nodeUID string) ([]cardLockState, error) {
-	return loadCards(ctx, tx, stationID, nodeUID, true)
+	cards, err := loadCards(ctx, tx, stationID, "", true)
+	if err != nil || nodeUID == "" {
+		return cards, err
+	}
+	var selected []cardLockState
+	for _, card := range cards {
+		if card.NodeUID == nodeUID {
+			selected = append(selected, card)
+		}
+	}
+	return selected, nil
+}
+
+// All station cards are locked in node/GPU order before issuing a grant.
+func issueFence(ctx context.Context, tx pgx.Tx, stationID string) (int64, error) {
+	var token int64
+	err := tx.QueryRow(ctx, `SELECT 1 + greatest(
+		coalesce((SELECT max(min_fencing_token) FROM station.gpu_physical_cards WHERE station_id=$1),0),
+		coalesce((SELECT max(fencing_token) FROM station.gpu_resource_leases WHERE station_id=$1),0))`, stationID).Scan(&token)
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE station.gpu_physical_cards SET min_fencing_token=$2 WHERE station_id=$1`, stationID, token)
+	return token, err
 }
 
 func loadCards(ctx context.Context, tx pgx.Tx, stationID, nodeUID string, lock bool) ([]cardLockState, error) {
@@ -1310,23 +1333,12 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 		selected := immediateChosen[:req.CardCount]
 		sort.Slice(selected, func(i, j int) bool { return selected[i].card.GPUUUID < selected[j].card.GPUUUID })
 
-		var maxFence int64
+		maxFence, err := issueFence(ctx, tx, s.StationID)
+		if err != nil {
+			return LeaseDecision{}, err
+		}
 		grantedGPUs := make([]string, 0, req.CardCount)
 		bypassedSet := map[string]bool{}
-		for _, sel := range selected {
-			nextToken := sel.card.MinFencingToken + 1
-			if nextToken > maxFence {
-				maxFence = nextToken
-			}
-		}
-		// Character swap persists its replay watermark on the model service's shared
-		// volume. Its next grant must advance past prior grants on either 5090.
-		// All node cards are locked above. Only selected cards are updated below.
-		if req.ConsumerKind == "video.character_swap" {
-			for _, card := range cards {
-				maxFence = max(maxFence, card.MinFencingToken+1)
-			}
-		}
 		for _, sel := range selected {
 			sel.card.MinFencingToken = maxFence
 			grantedGPUs = append(grantedGPUs, sel.card.GPUUUID)
