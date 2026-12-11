@@ -174,4 +174,17 @@ func TestServiceAccountLeaseLifecycleAcrossStopDatabase(t *testing.T) {
 	if n, err := fix.svc.ActiveLeaseCount(ctx, "image-sr"); err != nil || n != 0 {
 		t.Fatalf("lease not drained after release: %d err=%v", n, err)
 	}
+	// D-S7-10: immediately after explicit release, StopDrainLeaseCount holds stop
+	// scaling for PostReleaseFinalizationGrace (5s) so the operator control plane
+	// can commit status="succeeded" to PostgreSQL, then clears once 5s elapses.
+	if n, err := fix.svc.StopDrainLeaseCount(ctx, "image-sr"); err != nil || n != 1 {
+		t.Fatalf("expected StopDrainLeaseCount=1 during 5s post-release finalization grace, got %d err=%v", n, err)
+	}
+	if n, err := fix.svc.StopDrainLeaseCount(ctx, "world-dlss5"); err != nil || n != 0 {
+		t.Fatalf("expected idle app StopDrainLeaseCount=0, got %d err=%v", n, err)
+	}
+	fix.advanceTime(PostReleaseFinalizationGrace + 100*time.Millisecond)
+	if n, err := fix.svc.StopDrainLeaseCount(ctx, "image-sr"); err != nil || n != 0 {
+		t.Fatalf("expected StopDrainLeaseCount=0 after 5s post-release grace, got %d err=%v", n, err)
+	}
 }

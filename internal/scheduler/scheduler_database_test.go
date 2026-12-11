@@ -3608,6 +3608,20 @@ func TestExplicitReleaseDrainsResidentWorker(t *testing.T) {
 	if n, err := fix.svc.ActiveLeaseCount(ctx, caller.AppID); err != nil || n != 0 {
 		t.Fatalf("drain still blocked: %d %v", n, err)
 	}
+	// D-S7-10 + D-S7-6: during the first 5s after explicit Release -> reclaiming,
+	// StopDrainLeaseCount holds stop scaling for operator ledger finalization;
+	// ReconcileRestart must NOT refresh release_requested_at, so after 5s a still-alive
+	// resident worker unblocks stop scaling (preserving D-S7-6).
+	if n, err := fix.svc.StopDrainLeaseCount(ctx, caller.AppID); err != nil || n != 1 {
+		t.Fatalf("expected 5s finalization grace after resident release: %d %v", n, err)
+	}
+	fix.advanceTime(PostReleaseFinalizationGrace + 100*time.Millisecond)
+	if err := fix.svc.ReconcileRestart(ctx, RestartObservation{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := fix.svc.StopDrainLeaseCount(ctx, caller.AppID); err != nil || n != 0 {
+		t.Fatalf("D-S7-6 regression: resident reclaiming lease blocked stop past 5s grace: %d %v", n, err)
+	}
 	fix.verifier.defRes = VerifyTerminatedResult{Verified: true, ContainerExited: true, TombstoneFound: true}
 	if err := fix.svc.ReconcileRestart(ctx, RestartObservation{}); err != nil {
 		t.Fatal(err)
@@ -3615,5 +3629,15 @@ func TestExplicitReleaseDrainsResidentWorker(t *testing.T) {
 	got, err := fix.svc.GetLease(ctx, caller, lease.LeaseID)
 	if err != nil || got.State != "released" {
 		t.Fatalf("after worker termination: %+v %v", got, err)
+	}
+	// D-S7-10 (reclaimWorkload-first operators like video-engine-cluster): terminal
+	// transition to released stamps released_at for a fresh 5s ledger commit window,
+	// then clears cleanly after 5s.
+	if n, err := fix.svc.StopDrainLeaseCount(ctx, caller.AppID); err != nil || n != 1 {
+		t.Fatalf("expected 5s finalization grace after terminal released transition: %d %v", n, err)
+	}
+	fix.advanceTime(PostReleaseFinalizationGrace + 100*time.Millisecond)
+	if n, err := fix.svc.StopDrainLeaseCount(ctx, caller.AppID); err != nil || n != 0 {
+		t.Fatalf("expected finalization grace cleared 5s after terminal released: %d %v", n, err)
 	}
 }

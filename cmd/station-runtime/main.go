@@ -485,12 +485,21 @@ func run() int {
 		return 1
 	}
 	if gpuSvc != nil {
-		// D2: a stop waits for in-flight :5056 leases before scaling to zero.
-		driver.ActiveLeases = gpuSvc.ActiveLeaseCount
+		// D2 + D-S7-10: a stop waits for in-flight :5056 leases and a 5s post-release
+		// ledger finalization window before scaling operator control planes to zero.
+		driver.ActiveLeases = gpuSvc.StopDrainLeaseCount
 	}
 	if driver.Client != nil {
 		// Resident convergence for Apps desired stopped (independent of SSE).
-		convergence := &executor.StoppedConvergence{Store: &executor.PGStoppedStore{Pool: pool, StationID: station}, Client: driver.Client, StationID: station, Namespace: "verdantflare-app", ActiveLeases: driver.ActiveLeases, Logger: logger}
+		convergence := &executor.StoppedConvergence{
+			Store:             &executor.PGStoppedStore{Pool: pool, StationID: station},
+			Client:            driver.Client,
+			StationID:         station,
+			Namespace:         "verdantflare-app",
+			ActiveLeases:      driver.ActiveLeases,
+			FinalizationGrace: executor.DefaultStopFinalizationGrace,
+			Logger:            logger,
+		}
 		go convergence.Run(ctx)
 	}
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16384))

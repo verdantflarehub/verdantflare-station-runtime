@@ -2784,6 +2784,13 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 	}
 	cacheMap["last_rel_key"] = req.IdempotencyKey
 	cacheMap["last_rel_sha256"] = reqHash
+	if wasGranted && !isUnstartedAbort {
+		nowISO := s.now().UTC().Format(time.RFC3339Nano)
+		if _, has := cacheMap["release_requested_at"]; !has {
+			cacheMap["release_requested_at"] = nowISO
+		}
+		cacheMap["released_at"] = nowISO
+	}
 	newCacheRaw, _ := json.Marshal(cacheMap)
 	proofRaw, _ := json.Marshal(proof)
 
@@ -2892,14 +2899,17 @@ func (s *Service) markLeaseNodeUnknownOrQuarantined(
 	if err != nil {
 		return err
 	}
+	nowISO := s.now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(ctx, `
 		UPDATE station.gpu_resource_leases
 		   SET state = $3, blocking_reason = $4, version = version + 1, updated_at = now(),
-		       response_cache = CASE WHEN $4 = 'worker_still_holding_vram'
-		                             THEN response_cache || '{"release_requested":true}'::jsonb
-		                             ELSE response_cache END
+		       response_cache = CASE
+		           WHEN $4 IN ('worker_still_holding_vram', 'epoch_seal_proof_missing_or_invalid', 'warm_settle_proof_missing_or_invalid')
+		           THEN jsonb_build_object('release_requested_at', $5::text) || response_cache || '{"release_requested":true}'::jsonb
+		           ELSE response_cache
+		       END
 		 WHERE station_id = $1 AND lease_id = $2
-	`, s.StationID, leaseID, toState, strings.ToLower(reason)); err != nil {
+	`, s.StationID, leaseID, toState, strings.ToLower(reason), nowISO); err != nil {
 		return err
 	}
 	corrUUID := uuid.Must(uuid.NewV7()).String()
@@ -3965,7 +3975,10 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			})
 		case allVerified:
 			terminal := "expired"
-			if l.ResponseCache["release_requested"] == true || l.BlockingReason == "worker_still_holding_vram" {
+			if l.ResponseCache["release_requested"] == true ||
+				l.BlockingReason == "worker_still_holding_vram" ||
+				l.BlockingReason == "epoch_seal_proof_missing_or_invalid" ||
+				l.BlockingReason == "warm_settle_proof_missing_or_invalid" {
 				terminal = "released"
 			}
 			outcomes = append(outcomes, leaseOutcome{
@@ -4055,6 +4068,7 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			       revoke_acknowledged = CASE WHEN $5 THEN true ELSE revoke_acknowledged END,
 			       expires_at = $9,
 			       reclaim_proof = CASE WHEN $10 THEN $11::jsonb ELSE reclaim_proof END,
+			       response_cache = CASE WHEN $3 = 'released' THEN jsonb_build_object('released_at', $12::text) || response_cache ELSE response_cache END,
 			       version = version + 1,
 			       updated_at = now()
 			 WHERE station_id = $1
@@ -4062,7 +4076,7 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			   AND version = $6
 			   AND state = $7
 			   AND fencing_token = $8
-		`, s.StationID, out.lease.LeaseID, out.targetState, strings.ToLower(out.reason), out.revokeAcked, out.lease.Version, out.lease.State, out.lease.FencingToken, nextExpires, hasProofUpdate, string(updatedProofRaw))
+		`, s.StationID, out.lease.LeaseID, out.targetState, strings.ToLower(out.reason), out.revokeAcked, out.lease.Version, out.lease.State, out.lease.FencingToken, nextExpires, hasProofUpdate, string(updatedProofRaw), now.UTC().Format(time.RFC3339Nano))
 		if err != nil {
 			return err
 		}

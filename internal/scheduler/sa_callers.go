@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -93,4 +94,57 @@ func (s *Service) ActiveLeaseCount(ctx context.Context, appID string) (int, erro
 		   AND expires_at > $3
 	`, s.StationID, appID, s.now()).Scan(&n)
 	return n, err
+}
+
+// PostReleaseFinalizationGrace holds AppCenter stop scaling for 5s after an
+// in-flight GPU lease releases so the operator control plane can persist
+// status="succeeded" and artifact metadata to PostgreSQL before SIGTERM (D-S7-10).
+const PostReleaseFinalizationGrace = 5 * time.Second
+
+// StopDrainLeaseCount returns ActiveLeaseCount plus any granted leases for
+// appID still within PostReleaseFinalizationGrace of explicit release or
+// terminal release verification. Stuck resident workers in reclaiming age out
+// after 5s (preserving D-S7-6), and idle stops return 0 with zero delay.
+func (s *Service) StopDrainLeaseCount(ctx context.Context, appID string) (int, error) {
+	n, err := s.ActiveLeaseCount(ctx, appID)
+	if err != nil || s == nil || s.Pool == nil || appID == "" {
+		return n, err
+	}
+	now := s.now()
+	graceCutoff := now.Add(-PostReleaseFinalizationGrace)
+	rows, err := s.Pool.Query(ctx, `
+		SELECT response_cache
+		  FROM station.gpu_resource_leases
+		 WHERE station_id = $1
+		   AND holder_app_id = $2
+		   AND state IN ('releasing', 'reclaiming', 'released')
+		 ORDER BY updated_at DESC
+		 LIMIT 32
+	`, s.StationID, appID)
+	if err != nil {
+		return n, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return n, err
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		for _, key := range []string{"release_requested_at", "released_at"} {
+			if tsStr, ok := m[key].(string); ok && tsStr != "" {
+				if ts, pErr := time.Parse(time.RFC3339Nano, tsStr); pErr == nil && ts.After(graceCutoff) && !ts.After(now.Add(time.Minute)) {
+					n++
+					break
+				}
+			}
+		}
+	}
+	return n, rows.Err()
 }

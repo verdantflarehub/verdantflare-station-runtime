@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,18 +32,75 @@ type StoppedStore interface {
 	FinishStop(ctx context.Context, appID string) error
 }
 
+// DefaultStopFinalizationGrace holds post-drain scale-to-zero for 5s so an
+// operator control plane that just released its last lease/Job can persist
+// terminal task status (status="succeeded") to PostgreSQL before SIGTERM (D-S7-10).
+const DefaultStopFinalizationGrace = 5 * time.Second
+
 // StoppedConvergence is the resident D2 reconciler: an App desired stopped
 // whose stop timed out while leased work was in flight is scaled to zero as
 // soon as its :5056 leases and operator Jobs drain. It runs on a ticker in
 // Runtime and does not depend on any AppCenter session or SSE subscriber.
 type StoppedConvergence struct {
-	Store        StoppedStore
-	Client       kubernetes.Interface
-	StationID    string
-	Namespace    string
-	ActiveLeases func(ctx context.Context, appID string) (int, error)
-	Logger       *slog.Logger
-	Interval     time.Duration
+	Store             StoppedStore
+	Client            kubernetes.Interface
+	StationID         string
+	Namespace         string
+	ActiveLeases      func(ctx context.Context, appID string) (int, error)
+	FinalizationGrace time.Duration
+	Now               func() time.Time
+	Logger            *slog.Logger
+	Interval          time.Duration
+
+	mu               sync.Mutex
+	drainingObserved map[string]bool
+	drainClearedAt   map[string]time.Time
+}
+
+func (c *StoppedConvergence) now() time.Time {
+	if c != nil && c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *StoppedConvergence) noteDrainState(appID string, needsScale, draining bool) (holdForGrace bool) {
+	if c == nil || c.FinalizationGrace <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.drainingObserved == nil {
+		c.drainingObserved = map[string]bool{}
+	}
+	if c.drainClearedAt == nil {
+		c.drainClearedAt = map[string]time.Time{}
+	}
+	if !needsScale {
+		delete(c.drainingObserved, appID)
+		delete(c.drainClearedAt, appID)
+		return false
+	}
+	if draining {
+		c.drainingObserved[appID] = true
+		delete(c.drainClearedAt, appID)
+		return true
+	}
+	if !c.drainingObserved[appID] {
+		return false
+	}
+	now := c.now()
+	clearedAt, ok := c.drainClearedAt[appID]
+	if !ok {
+		c.drainClearedAt[appID] = now
+		return true
+	}
+	if now.Sub(clearedAt) < c.FinalizationGrace {
+		return true
+	}
+	delete(c.drainingObserved, appID)
+	delete(c.drainClearedAt, appID)
+	return false
 }
 
 func (c *StoppedConvergence) Run(ctx context.Context) {
@@ -133,8 +191,12 @@ func (c *StoppedConvergence) converge(ctx context.Context, app StoppedApp) error
 		}
 	}
 	draining, err := c.draining(ctx, app)
-	if err != nil || draining {
+	if err != nil {
 		return err
+	}
+	holdForGrace := c.noteDrainState(app.AppID, needsScale, draining)
+	if draining || holdForGrace {
+		return nil
 	}
 	if settled {
 		return c.Store.FinishStop(ctx, app.AppID)

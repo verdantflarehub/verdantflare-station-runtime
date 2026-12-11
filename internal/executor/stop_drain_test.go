@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	pb "github.com/verdantflarehub/verdantflare-station-runtime/api/runtimev1"
@@ -183,5 +184,88 @@ func TestStoppedConvergenceRespectsLockEligibilityAndOwnership(t *testing.T) {
 	}
 	if store.locked != 0 || replicasOf(t, fix, "music-rvc-control") != 1 || replicasOf(t, fix, "music-rvc") != 1 {
 		t.Fatal("foreign installation or station must not be converged")
+	}
+}
+
+// D-S7-10: when FinalizationGrace > 0, an app that was actively draining must
+// hold control-plane scale-to-zero until FinalizationGrace elapses after drain
+// clears so the operator can persist status="succeeded" to PostgreSQL, while an
+// app that had zero active work scales on the first tick without extra delay.
+func TestStoppedConvergencePostDrainFinalizationGrace(t *testing.T) {
+	ctx := context.Background()
+	fix := newOperatorChartFixture(t, "video-engine-cluster", "video-engine-cluster-control",
+		[]subWorkloadSpec{{name: "video-engine-cluster-fasth3", replicas: 1}},
+		"0.1.11",
+	)
+	now := time.Date(2026, 12, 11, 3, 30, 0, 0, time.UTC)
+	leases := 1
+	store := &fakeStoppedStore{apps: []StoppedApp{{AppID: fix.appID, InstallationID: fix.installationID}}, eligible: true}
+	conv := &StoppedConvergence{
+		Store:             store,
+		Client:            fix.client,
+		StationID:         fix.stationID,
+		Namespace:         fix.namespace,
+		FinalizationGrace: DefaultStopFinalizationGrace,
+		Now:               func() time.Time { return now },
+		ActiveLeases:      func(context.Context, string) (int, error) { return leases, nil },
+	}
+
+	// Tick 1: lease is active -> drainingObserved recorded, no scale.
+	if err := conv.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if replicasOf(t, fix, "video-engine-cluster-control") != 1 {
+		t.Fatal("scaled while lease active")
+	}
+
+	// Tick 2 (100ms after lease release): drain just cleared -> held by 5s FinalizationGrace!
+	leases = 0
+	now = now.Add(100 * time.Millisecond)
+	if err := conv.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if store.locked != 0 || replicasOf(t, fix, "video-engine-cluster-control") != 1 {
+		t.Fatalf("D-S7-10 regression: control scaled 100ms after drain before finalization grace elapsed (locked=%d)", store.locked)
+	}
+
+	// Tick 3 (+3s, still < 5s grace): still held so operator ledger commit finishes safely.
+	now = now.Add(3 * time.Second)
+	if err := conv.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if store.locked != 0 || replicasOf(t, fix, "video-engine-cluster-control") != 1 {
+		t.Fatalf("D-S7-10 regression: control scaled at 3.1s (< 5s grace)")
+	}
+
+	// Tick 4 (+2.5s -> 5.5s >= 5s grace): scales control & sub-workloads cleanly to zero.
+	now = now.Add(2500 * time.Millisecond)
+	if err := conv.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if store.locked != 1 || replicasOf(t, fix, "video-engine-cluster-control") != 0 || replicasOf(t, fix, "video-engine-cluster-fasth3") != 0 {
+		t.Fatalf("expected scale to zero once 5s finalization grace elapsed, locked=%d ctrl=%d sub=%d",
+			store.locked, replicasOf(t, fix, "video-engine-cluster-control"), replicasOf(t, fix, "video-engine-cluster-fasth3"))
+	}
+
+	// Idle app (never observed draining) scales immediately on first tick without grace delay.
+	idleFix := newOperatorChartFixture(t, "world-dlss5", "world-dlss5-control",
+		[]subWorkloadSpec{{name: "world-dlss5-worker", replicas: 0}},
+		"0.1.3",
+	)
+	idleStore := &fakeStoppedStore{apps: []StoppedApp{{AppID: idleFix.appID, InstallationID: idleFix.installationID}}, eligible: true}
+	idleConv := &StoppedConvergence{
+		Store:             idleStore,
+		Client:            idleFix.client,
+		StationID:         idleFix.stationID,
+		Namespace:         idleFix.namespace,
+		FinalizationGrace: DefaultStopFinalizationGrace,
+		Now:               func() time.Time { return now },
+		ActiveLeases:      func(context.Context, string) (int, error) { return 0, nil },
+	}
+	if err := idleConv.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if idleStore.locked != 1 || replicasOf(t, idleFix, "world-dlss5-control") != 0 {
+		t.Fatalf("idle app should scale immediately on first tick without grace delay, locked=%d", idleStore.locked)
 	}
 }
