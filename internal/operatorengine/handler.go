@@ -129,6 +129,12 @@ type Backend interface {
 	DeleteJob(ctx context.Context, scope AppScope, jobName string) error
 }
 
+// GPUPinner is implemented by backends that can pin an app's inference pods to
+// the card its :5056 lease granted before warm scales them up.
+type GPUPinner interface {
+	PinInferenceGPU(ctx context.Context, scope AppScope, leaseID string) error
+}
+
 type Handler struct {
 	jobMu   sync.Mutex
 	Auth    Authenticator
@@ -346,6 +352,13 @@ func (h *Handler) handleWarm(w http.ResponseWriter, r *http.Request, scope AppSc
 	if len(names) == 0 {
 		writeErr(w, http.StatusForbidden, "OUT_OF_SCOPE", "app has no registered inference deployment")
 		return
+	}
+	if pinner, ok := h.Backend.(GPUPinner); ok {
+		if err := pinner.PinInferenceGPU(r.Context(), scope, req.LeaseID); err != nil {
+			h.audit(scope.AppID, "warm", targetName, req.LeaseID, "PIN_FAILED", started)
+			writeErr(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "failed to pin inference deployment to the leased GPU")
+			return
+		}
 	}
 	if err := h.Backend.ScaleInference(r.Context(), scope, 1); err != nil {
 		h.audit(scope.AppID, "warm", targetName, req.LeaseID, "FAILED", started)

@@ -8,6 +8,7 @@ import (
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/scheduler"
 	"log/slog"
 	"net/http"
+	"os"
 )
 
 func runtimeControlMux(gpu, operator http.Handler) http.Handler {
@@ -17,7 +18,8 @@ func runtimeControlMux(gpu, operator http.Handler) http.Handler {
 	return mux
 }
 func operatorEngineHandler(driver *executor.Kubernetes, pool *pgxpool.Pool, station string, gpu *scheduler.Service, logger *slog.Logger) http.Handler {
-	backend := &operatorengine.KubernetesBackend{Client: driver.Client, Pool: pool, StationID: station, Namespace: "verdantflare-app", Scheduler: gpu}
+	backend := &operatorengine.KubernetesBackend{Client: driver.Client, Pool: pool, StationID: station, Namespace: "verdantflare-app", Scheduler: gpu,
+		PinLeasedGPUApps: operatorengine.ParseAppSet(os.Getenv("OPERATOR_PIN_LEASED_GPU_APPS"))}
 	if helm, ok := driver.Charts.(*executor.HelmLifecycle); ok {
 		backend.Scope = func(ctx context.Context, id string) (operatorengine.AppScope, bool, error) {
 			return helm.OperatorScope(ctx, backend.Namespace, id, station)

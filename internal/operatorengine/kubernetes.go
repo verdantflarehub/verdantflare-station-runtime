@@ -33,6 +33,83 @@ type KubernetesBackend struct {
 	Scope     func(context.Context, string) (AppScope, bool, error)
 	// Installation validates a Helm scope against Core's durable installation.
 	Installation func(context.Context, AppScope) (bool, error)
+	// PinLeasedGPUApps lists apps whose inference pods are pinned to the card
+	// the :5056 lease granted. Without pinning the device plugin may place the
+	// pod on the other (time-sliced) card; if that card is busy the rebind is
+	// rejected and the session fails.
+	PinLeasedGPUApps map[string]bool
+}
+
+// ParseAppSet parses a comma-separated list of app IDs.
+func ParseAppSet(raw string) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range strings.Split(raw, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// PinInferenceGPU writes the leased card into the GPU containers of an
+// opted-in app before warm scales it up. It only touches single-card leases
+// and is a no-op when the template already targets that card.
+func (b *KubernetesBackend) PinInferenceGPU(ctx context.Context, s AppScope, leaseID string) error {
+	if !b.PinLeasedGPUApps[s.AppID] || b.Scheduler == nil {
+		return nil
+	}
+	d, err := b.Scheduler.GetLease(ctx, scheduler.CallerIdentity{AppID: s.AppID, Kind: scheduler.CallerConsumer}, leaseID)
+	if err != nil {
+		return err
+	}
+	if d.HolderAppID != s.AppID || len(d.GPUUUIDs) != 1 || strings.TrimSpace(d.GPUUUIDs[0]) == "" {
+		return nil
+	}
+	gpu := strings.TrimSpace(d.GPUUUIDs[0])
+	for _, name := range deploymentNames(s) {
+		dep, err := b.deployment(ctx, s, name)
+		if err != nil {
+			return err
+		}
+		if !pinGPUEnv(&dep.Spec.Template.Spec, gpu) {
+			continue
+		}
+		if _, err = b.Client.AppsV1().Deployments(s.Namespace).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pinGPUEnv sets NVIDIA_VISIBLE_DEVICES and LEASED_GPU_UUID on every container
+// that requests exactly one GPU. It reports whether the spec changed.
+func pinGPUEnv(spec *corev1.PodSpec, gpu string) bool {
+	changed := false
+	for i := range spec.Containers {
+		c := &spec.Containers[i]
+		q, ok := c.Resources.Limits["nvidia.com/gpu"]
+		if !ok || q.Value() != 1 {
+			continue
+		}
+		for _, name := range []string{"NVIDIA_VISIBLE_DEVICES", "LEASED_GPU_UUID"} {
+			found := false
+			for j := range c.Env {
+				if c.Env[j].Name != name {
+					continue
+				}
+				found = true
+				if c.Env[j].Value != gpu || c.Env[j].ValueFrom != nil {
+					c.Env[j].Value, c.Env[j].ValueFrom = gpu, nil
+					changed = true
+				}
+			}
+			if !found {
+				c.Env = append(c.Env, corev1.EnvVar{Name: name, Value: gpu})
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 func (b *KubernetesBackend) installed(ctx context.Context, s AppScope) (bool, error) {
