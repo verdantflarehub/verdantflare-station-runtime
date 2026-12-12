@@ -25,8 +25,8 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	if k.Charts == nil {
 		return failed("SERVICE_UNAVAILABLE", "Helm execution is unavailable"), nil
 	}
-	if t.ForceUpgrade && (action != "upgrade" || t.AppID == "image-mcp" || t.RecoveryBaselineID != "" || t.AdoptExisting) {
-		return failed("CONFLICT", errForceUnsupported.Error()+": force mode applies only to channel app upgrades; upgrade was not executed"), nil
+	if t.ForceUpgrade && (action != "upgrade" || t.RecoveryBaselineID != "" || t.AdoptExisting) {
+		return failed("CONFLICT", errForceUnsupported.Error()+": force mode applies only to managed app upgrades; upgrade was not executed"), nil
 	}
 	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
 	live, err := deployments.Get(ctx, t.Deployment.Name, metav1.GetOptions{})
@@ -86,8 +86,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 			// this operation, or reject changed ownership and resource identity.
 			return Result{}, err
 		}
-		if errors.Is(err, errImageUpgradeDraining) || errors.Is(err, errImageUpgradeAdmissionRetry) ||
-			errors.Is(err, errForceHandoverDraining) || errors.Is(err, errForceHandoverRetry) {
+		if errors.Is(err, errImageUpgradeDraining) || errors.Is(err, errImageUpgradeAdmissionRetry) {
 			return Result{"running", "installing", "", ""}, nil
 		}
 		if result, ok := channelActivityResult(err); ok {

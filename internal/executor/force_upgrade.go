@@ -3,7 +3,6 @@ package executor
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,25 +16,20 @@ import (
 	"github.com/google/uuid"
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/strictjson"
 	"helm.sh/helm/v3/pkg/release"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
 )
 
-// Administrator force upgrade (AppCenter guard protocol 5). Instead of refusing
-// an upgrade while a channel reports in-flight calls, Runtime proves that no
-// call is inside the process and every persisted call is recoverable by its
-// original identity, then replaces the release. Ordinary upgrades are unchanged.
-
-//go:embed higgsfield_0521_ledger.py
-var higgsfieldLedgerProgram string
+// Administrator force upgrade (AppCenter guard protocol 5). An administrator
+// may replace any managed app with a released newer version without waiting
+// for in-flight work to drain. Runtime still verifies the release, template,
+// workload binding and persistent task store; it closes admission on a best
+// effort basis and then runs the ordinary managed replacement. Persistent
+// volumes and task records stay with the installation. Ordinary upgrades are
+// unchanged and keep their drain and INSTALLATION_BUSY refusal.
 
 var (
-	errForceInProcess    = errors.New("FORCE_IN_PROCESS")
-	errForceUnverifiable = errors.New("FORCE_UNVERIFIABLE")
-	errForceUnsupported  = errors.New("FORCE_UNSUPPORTED")
-	// Draining and transport failures keep the operation running; the next
-	// reconcile of the same operation repeats the idempotent hold.
+	errForceUnsupported = errors.New("FORCE_UNSUPPORTED")
+	// Draining and transport failures of the handover call itself; a force
+	// upgrade proceeds past them, the release step retries transport failures.
 	errForceHandoverDraining = errors.New("channel upgrade handover is draining")
 	errForceHandoverRetry    = errors.New("channel upgrade handover must be read again on the original operation")
 	errForceHandoverAbsent   = errors.New("channel has no upgrade handover endpoint")
@@ -45,23 +39,11 @@ const (
 	upgradeHandoverPath     = "/internal/upgrade-handover"
 	upgradeHandoverProtocol = 1
 	forceStagesLimit        = 64
+	forceHandoverTimeout    = 10 * time.Second
 )
 
-// A trusted ledger reader is bound to one exact running channel version whose
-// persisted journal and stage semantics were verified from source. New
-// versions must implement the handover endpoint instead of extending guesses.
-type forceLedgerReader struct {
-	container  string
-	stateMount string
-	program    string
-}
-
-var forceLedgerReaders = map[string]forceLedgerReader{
-	// higgsfield_gateway/jobs.py at 0.5.21: /data/higgsfield/jobs.sqlite3, table
-	// jobs, JSON record{status,stage,remote_id}. See higgsfield_0521_ledger.py.
-	"higgsfield@0.5.21": {container: "gateway", stateMount: "/data/higgsfield", program: higgsfieldLedgerProgram},
-}
-
+// forceLedgerCounts is the informational occupancy a channel reports when it
+// accepts a hold. It is logged and never used to refuse a force upgrade.
 type forceLedgerCounts struct {
 	InProcess    int            `json:"in_process"`
 	Recoverable  int            `json:"recoverable"`
@@ -71,8 +53,6 @@ type forceLedgerCounts struct {
 
 type forceHandoverEnv struct {
 	probe channelActivityProbe
-	// readLedger runs a trusted reader inside the single running workload pod.
-	readLedger func(ctx context.Context, namespace, workload string, reader forceLedgerReader) ([]byte, error)
 }
 
 func validForceCounts(c forceLedgerCounts) bool {
@@ -85,16 +65,6 @@ func validForceCounts(c forceLedgerCounts) bool {
 		}
 	}
 	return true
-}
-
-func forceCountsAllowUpgrade(c forceLedgerCounts) error {
-	if c.InProcess > 0 {
-		return fmt.Errorf("%w: %d in-process calls", errForceInProcess, c.InProcess)
-	}
-	if c.Unverifiable > 0 {
-		return fmt.Errorf("%w: %d unverifiable records", errForceUnverifiable, c.Unverifiable)
-	}
-	return nil
 }
 
 // channelUpgradeHandover calls the channel handover endpoint (design 6.2).
@@ -199,120 +169,57 @@ func releaseUpgradeHandover(ctx context.Context, d *channelActivityDeclaration, 
 	return err
 }
 
-func parseForceLedger(raw []byte) (forceLedgerCounts, error) {
-	var out struct {
-		Schema       int            `json:"schema_version"`
-		InProcess    int            `json:"in_process"`
-		Recoverable  int            `json:"recoverable"`
-		Unverifiable int            `json:"unverifiable"`
-		Stages       map[string]int `json:"stages"`
-	}
-	raw = bytes.TrimRight(raw, "\r\n")
-	if strictjson.Decode(bytes.NewReader(raw), 16<<10, &out) != nil || out.Schema != 1 || out.Stages == nil {
-		return forceLedgerCounts{}, fmt.Errorf("%w: trusted ledger reader reported no classification", errOCIActivityUnavailable)
-	}
-	counts := forceLedgerCounts{InProcess: out.InProcess, Recoverable: out.Recoverable, Unverifiable: out.Unverifiable, Stages: out.Stages}
-	if !validForceCounts(counts) {
-		return forceLedgerCounts{}, fmt.Errorf("%w: trusted ledger reader reported no classification", errOCIActivityUnavailable)
-	}
-	return counts, nil
-}
-
-func runningAppVersion(rel *release.Release) string {
-	if rel == nil || rel.Chart == nil || rel.Chart.Metadata == nil {
-		return ""
-	}
-	return rel.Chart.Metadata.AppVersion
-}
-
-// forceUpgradeHandover runs immediately before Helm (design 6.1). It returns
-// the declaration whose admission this operation holds, or nil when nothing
-// is held (trusted ledger mode or a workload without a ready replica).
-func forceUpgradeHandover(ctx context.Context, current *release.Release, t Target, operation string, env forceHandoverEnv) (*channelActivityDeclaration, error) {
-	if t.AppID == "image-mcp" {
-		return nil, fmt.Errorf("%w: Image MCP uses its own admission drain", errForceUnsupported)
-	}
-	if id, err := uuid.Parse(operation); err != nil || id.String() != operation || t.Deployment == nil {
-		return nil, fmt.Errorf("%w: invalid force upgrade identity", errOCIActivityUnavailable)
+// forceUpgradeHandover runs immediately before Helm. It asks a channel that
+// declares activity to hold admission so no new call starts on the old
+// version, and returns the declaration whose hold must be released later.
+// It never refuses: in-process, unverifiable or unreadable work does not block
+// an administrator force upgrade. Image MCP closes admission through its own
+// drain in the Helm lifecycle and holds nothing here.
+func forceUpgradeHandover(ctx context.Context, current *release.Release, t Target, operation string, env forceHandoverEnv) *channelActivityDeclaration {
+	if t.AppID == "image-mcp" || t.Deployment == nil {
+		return nil
 	}
 	d, err := declaredChannelActivity(current)
-	if err != nil {
-		return nil, err
-	}
-	if d == nil {
-		return nil, fmt.Errorf("%w: running release does not declare channel activity", errForceUnsupported)
+	if err != nil || d == nil {
+		slog.Info("force_upgrade_handover", "app_id", t.AppID, "operation_id", operation, "mode", "no_channel_activity")
+		return nil
 	}
 	namespace, workload := t.Deployment.Namespace, t.Deployment.Name
 	if env.probe.Ready != nil {
-		ready, err := env.probe.Ready(ctx, namespace, workload)
-		if err != nil {
-			return nil, fmt.Errorf("%w: workload readiness is unknown", errOCIActivityUnavailable)
-		}
-		if ready == 0 {
-			// No process can own in-process work; persisted records stay in the PVC.
-			slog.Info("force_upgrade_handover", "app_id", t.AppID, "operation_id", operation, "basis_operation_id", t.ForceBasisOperationID, "mode", "no_ready_replica")
-			return nil, nil
+		if ready, err := env.probe.Ready(ctx, namespace, workload); err == nil && ready == 0 {
+			slog.Info("force_upgrade_handover", "app_id", t.AppID, "operation_id", operation, "mode", "no_ready_replica")
+			return nil
 		}
 	}
-	counts, err := channelUpgradeHandover(ctx, d, t.AppID, namespace, operation, "hold", env.probe)
+	holdCtx, cancel := context.WithTimeout(ctx, forceHandoverTimeout)
+	defer cancel()
+	counts, err := channelUpgradeHandover(holdCtx, d, t.AppID, namespace, operation, "hold", env.probe)
 	switch {
 	case err == nil:
-		if err := forceCountsAllowUpgrade(counts); err != nil {
-			_ = releaseUpgradeHandover(ctx, d, t, operation, env.probe)
-			return nil, err
-		}
-		logForceHandover(t, operation, "handover", counts)
-		return d, nil
-	case errors.Is(err, errForceHandoverDraining), errors.Is(err, errForceHandoverRetry):
-		return nil, err
-	case !errors.Is(err, errForceHandoverAbsent):
-		// The hold may have been applied before the response failed validation.
-		_ = releaseUpgradeHandover(ctx, d, t, operation, env.probe)
-		return nil, err
+		slog.Info("force_upgrade_handover", "app_id", t.AppID, "operation_id", operation, "mode", "held",
+			"in_process", counts.InProcess, "recoverable", counts.Recoverable, "unverifiable", counts.Unverifiable, "stages", counts.Stages)
+		return d
+	case errors.Is(err, errForceHandoverAbsent):
+		slog.Info("force_upgrade_handover", "app_id", t.AppID, "operation_id", operation, "mode", "no_handover_endpoint")
+		return nil
+	default:
+		// The hold may have been applied (draining, or a response that failed
+		// validation); keep the declaration so the hold is released later.
+		slog.Warn("force_upgrade_handover", "app_id", t.AppID, "operation_id", operation, "mode", "best_effort", "error", err.Error())
+		return d
 	}
-	version := runningAppVersion(current)
-	reader, ok := forceLedgerReaders[t.AppID+"@"+version]
-	if !ok {
-		return nil, fmt.Errorf("%w: running version %s has neither an upgrade handover endpoint nor a trusted ledger reader", errForceUnsupported, version)
-	}
-	if env.readLedger == nil {
-		return nil, fmt.Errorf("%w: trusted ledger reader is unavailable", errOCIActivityUnavailable)
-	}
-	// This is the final read: the old version has no admission hold, so Helm
-	// must follow immediately and new in-process work aborts the replacement.
-	raw, err := env.readLedger(ctx, namespace, workload, reader)
-	if err != nil {
-		return nil, fmt.Errorf("%w: trusted ledger is unreadable", errForceHandoverRetry)
-	}
-	counts, err = parseForceLedger(raw)
-	if err != nil {
-		return nil, err
-	}
-	if err := forceCountsAllowUpgrade(counts); err != nil {
-		return nil, err
-	}
-	logForceHandover(t, operation, "trusted_ledger", counts)
-	return nil, nil
-}
-
-func logForceHandover(t Target, operation, mode string, c forceLedgerCounts) {
-	slog.Info("force_upgrade_handover", "app_id", t.AppID, "operation_id", operation, "basis_operation_id", t.ForceBasisOperationID,
-		"mode", mode, "recoverable", c.Recoverable, "stages", c.Stages)
 }
 
 // forceHolds remembers, per force operation, whether this Runtime process took
 // a channel admission hold. Finish skips the release when it is known that no
-// hold was taken (trusted ledger mode, no ready replica). After a Runtime
+// hold was taken (no channel activity, no endpoint, no ready replica). After a Runtime
 // restart the entry is gone and Finish falls back to a best-effort release.
 var forceHolds sync.Map
 
 // runForceUpgrade wraps the Helm mutation: a failed mutation reopens admission
 // held by this operation before the failure is reported.
 func runForceUpgrade(ctx context.Context, current *release.Release, t Target, operation string, env forceHandoverEnv, apply func() error) error {
-	held, err := forceUpgradeHandover(ctx, current, t, operation, env)
-	if err != nil {
-		return err
-	}
+	held := forceUpgradeHandover(ctx, current, t, operation, env)
 	forceHolds.Store(operation, held != nil)
 	if err := apply(); err != nil {
 		_ = releaseUpgradeHandover(ctx, held, t, operation, env.probe)
@@ -321,91 +228,8 @@ func runForceUpgrade(ctx context.Context, current *release.Release, t Target, op
 	return nil
 }
 
-// forceLedgerPod resolves the single ready pod of the bound workload whose
-// container still runs the verified image with the expected state mount.
-func forceLedgerPod(ctx context.Context, client kubernetes.Interface, namespace, workload string, reader forceLedgerReader) (string, error) {
-	invalid := errors.New("trusted ledger pod is unavailable")
-	d, err := client.AppsV1().Deployments(namespace).Get(ctx, workload, metav1.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	var want *corev1.Container
-	for i := range d.Spec.Template.Spec.Containers {
-		if d.Spec.Template.Spec.Containers[i].Name == reader.container {
-			want = &d.Spec.Template.Spec.Containers[i]
-		}
-	}
-	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
-	if want == nil || err != nil || selector.Empty() {
-		return "", invalid
-	}
-	pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
-	if err != nil {
-		return "", err
-	}
-	if len(pods.Items) != 1 {
-		return "", invalid
-	}
-	p := pods.Items[0]
-	owner := metav1.GetControllerOf(&p)
-	if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || owner == nil || owner.Kind != "ReplicaSet" ||
-		(p.Spec.ShareProcessNamespace != nil && *p.Spec.ShareProcessNamespace) {
-		return "", invalid
-	}
-	rs, err := client.AppsV1().ReplicaSets(namespace).Get(ctx, owner.Name, metav1.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	parent := metav1.GetControllerOf(rs)
-	if rs.UID != owner.UID || parent == nil || parent.Kind != "Deployment" || parent.UID != d.UID {
-		return "", invalid
-	}
-	for _, c := range p.Spec.Containers {
-		if c.Name != reader.container {
-			continue
-		}
-		stateMount := false
-		for _, m := range c.VolumeMounts {
-			stateMount = stateMount || (m.MountPath == reader.stateMount && !m.ReadOnly)
-		}
-		if c.Image != want.Image || len(c.Command) != 0 || len(c.Args) != 0 || !stateMount ||
-			c.SecurityContext == nil || c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
-			return "", invalid
-		}
-		for _, s := range p.Status.ContainerStatuses {
-			if s.Name == reader.container && s.Ready && s.State.Running != nil {
-				return p.Name, nil
-			}
-		}
-	}
-	return "", invalid
-}
-
-func (h *HelmLifecycle) readForceLedger(ctx context.Context, namespace, workload string, reader forceLedgerReader) ([]byte, error) {
-	if h.Getter == nil {
-		return nil, errors.New("Kubernetes access is unavailable")
-	}
-	config, err := h.Getter.ToRESTConfig()
-	if err != nil {
-		return nil, err
-	}
-	client, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return nil, err
-	}
-	pod, err := forceLedgerPod(ctx, client, namespace, workload, reader)
-	if err != nil {
-		return nil, err
-	}
-	return newFixedMaintenanceExec(config, client, reader.program)(ctx, namespace, pod, reader.container, nil)
-}
-
 func (h *HelmLifecycle) forceHandoverEnv() forceHandoverEnv {
-	env := forceHandoverEnv{probe: h.channelProbe(), readLedger: h.readForceLedger}
-	if h.forceLedger != nil {
-		env.readLedger = h.forceLedger
-	}
-	return env
+	return forceHandoverEnv{probe: h.channelProbe()}
 }
 
 // FinishForceUpgrade reopens admission after the target rollout is Ready. Only

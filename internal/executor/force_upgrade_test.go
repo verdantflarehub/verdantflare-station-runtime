@@ -129,9 +129,6 @@ type handoverCall struct{ url, auth, action, operation string }
 type handoverStub struct {
 	replies map[string]handoverReply
 	calls   []handoverCall
-	ledger  []string
-	output  []byte
-	execErr error
 	ready   int32
 }
 
@@ -166,13 +163,6 @@ func (s *handoverStub) env() forceHandoverEnv {
 			},
 			Ready: func(context.Context, string, string) (int32, error) { return s.ready, nil },
 		},
-		readLedger: func(_ context.Context, namespace, workload string, reader forceLedgerReader) ([]byte, error) {
-			s.ledger = append(s.ledger, namespace+"/"+workload+"/"+reader.container)
-			if reader.program != higgsfieldLedgerProgram {
-				return nil, errors.New("unexpected reader program")
-			}
-			return s.output, s.execErr
-		},
 	}
 }
 
@@ -190,126 +180,59 @@ func (s *handoverStub) actions() string {
 	return strings.Join(out, ",")
 }
 
-func TestForceUpgradeHandoverProtocol(t *testing.T) {
+func TestForceUpgradeHandoverIsBestEffort(t *testing.T) {
 	operation := uuid.NewString()
+	draining := handoverReply{status: 200, body: `{"schema_version":1,"operation_id":"OP","phase":"draining","in_process":1,"recoverable":0,"unverifiable":0,"stages":{}}`}
+	conflict := handoverReply{status: 200, body: `{"schema_version":1,"operation_id":"OP","phase":"conflict","in_process":0,"recoverable":0,"unverifiable":0,"stages":{}}`}
 	for _, tc := range []struct {
 		name    string
-		hold    handoverReply
-		want    error
+		hold    *handoverReply
 		held    bool
 		actions string
-		prefix  string
 	}{
-		{"held and idle", held(0, 2, 0), nil, true, "hold", ""},
-		{"draining keeps operation running", handoverReply{status: 200, body: `{"schema_version":1,"operation_id":"OP","phase":"draining","in_process":1,"recoverable":0,"unverifiable":0,"stages":{}}`}, errForceHandoverDraining, false, "hold", ""},
-		{"in-process work", held(1, 0, 0), errForceInProcess, false, "hold,release", "FORCE_IN_PROCESS: 1 in-process calls"},
-		{"unverifiable records", held(0, 1, 2), errForceUnverifiable, false, "hold,release", "FORCE_UNVERIFIABLE: 2 unverifiable records"},
-		{"server error retries", handoverReply{status: 503, body: `{}`}, errForceHandoverRetry, false, "hold", ""},
-		{"network error retries", handoverReply{err: errors.New("dial refused")}, errForceHandoverRetry, false, "hold", ""},
-		{"held by another operation", handoverReply{status: 200, body: `{"schema_version":1,"operation_id":"OP","phase":"conflict","in_process":0,"recoverable":0,"unverifiable":0,"stages":{}}`}, errOCIActivityUnavailable, false, "hold,release", "Task occupancy is unavailable"},
-		{"foreign operation echo", handoverReply{status: 200, body: `{"schema_version":1,"operation_id":"` + uuid.NewString() + `","phase":"held","in_process":0,"recoverable":0,"unverifiable":0,"stages":{}}`}, errOCIActivityUnavailable, false, "hold,release", ""},
-		{"missing counts", handoverReply{status: 200, body: `{"schema_version":1,"operation_id":"OP","phase":"held","stages":{}}`}, errOCIActivityUnavailable, false, "hold,release", ""},
-		{"unauthorized", handoverReply{status: 401, body: `{}`}, errOCIActivityUnavailable, false, "hold,release", ""},
+		{"held and idle", &[]handoverReply{held(0, 2, 0)}[0], true, "hold"},
+		{"in-process work does not refuse", &[]handoverReply{held(2, 0, 0)}[0], true, "hold"},
+		{"unverifiable records do not refuse", &[]handoverReply{held(0, 1, 3)}[0], true, "hold"},
+		{"draining proceeds", &draining, true, "hold"},
+		{"held by another operation proceeds", &conflict, true, "hold"},
+		{"server error proceeds", &handoverReply{status: 503, body: `{}`}, true, "hold"},
+		{"network error proceeds", &handoverReply{err: errors.New("dial refused")}, true, "hold"},
+		{"unauthorized proceeds", &handoverReply{status: 401, body: `{}`}, true, "hold"},
+		{"no handover endpoint", nil, false, "hold"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stub := &handoverStub{ready: 1, replies: map[string]handoverReply{"hold": tc.hold, "release": openReply}}
-			d, err := forceUpgradeHandover(context.Background(), forceRelease("0.5.30", forceChannelYAML), forceTarget(), operation, stub.env())
-			if !errors.Is(err, tc.want) || (err == nil) != (tc.want == nil) || (d != nil) != tc.held {
-				t.Fatalf("unexpected handover outcome: held=%v err=%v", d != nil, err)
+			stub := &handoverStub{ready: 1, replies: map[string]handoverReply{}}
+			if tc.hold != nil {
+				stub.replies["hold"] = *tc.hold
 			}
-			if stub.actions() != tc.actions || len(stub.ledger) != 0 {
-				t.Fatalf("unexpected handover calls %q ledger=%v", stub.actions(), stub.ledger)
+			d := forceUpgradeHandover(context.Background(), forceRelease("0.5.21", forceChannelYAML), forceTarget(), operation, stub.env())
+			if (d != nil) != tc.held || stub.actions() != tc.actions {
+				t.Fatalf("unexpected handover outcome: held=%v calls=%q", d != nil, stub.actions())
 			}
 			want := handoverCall{"http://higgsfield-channel.verdantflare-app.svc.cluster.local:8001/internal/upgrade-handover", "Bearer " + activityTestToken, "hold", operation}
 			if stub.calls[0] != want {
 				t.Fatalf("unexpected handover request %+v", stub.calls[0])
 			}
-			if tc.prefix != "" {
-				result, ok := channelActivityResult(err)
-				if !ok || result.Status != "failed" || !strings.HasPrefix(result.Message, tc.prefix) || !strings.HasSuffix(result.Message, "upgrade was not executed") {
-					t.Fatalf("unexpected result %+v", result)
-				}
-				if errors.Is(err, errForceInProcess) || errors.Is(err, errForceUnverifiable) {
-					if result.Code != "CONFLICT" {
-						t.Fatalf("force refusal must be CONFLICT: %+v", result)
-					}
-				} else if result.Code != "SERVICE_UNAVAILABLE" {
-					t.Fatalf("unreadable handover must be SERVICE_UNAVAILABLE: %+v", result)
-				}
-			}
 		})
 	}
-}
-
-func TestForceUpgradeTrustedLedgerFallback(t *testing.T) {
-	operation := uuid.NewString()
-	ledger := func(inProcess, recoverable, unverifiable int) []byte {
-		return []byte(fmt.Sprintf("{\"in_process\": %d, \"recoverable\": %d, \"schema_version\": 1, \"stages\": {\"remote_pending\": 1, \"submission_unknown\": %d}, \"unverifiable\": %d}\n", inProcess, recoverable, recoverable-1, unverifiable))
-	}
-	for _, tc := range []struct {
-		name    string
-		version string
-		yaml    string
-		output  []byte
-		execErr error
-		ready   int32
-		want    error
-		reads   int
-		prefix  string
-	}{
-		{"recoverable records hand over", "0.5.21", forceChannelYAML, ledger(0, 2, 0), nil, 1, nil, 1, ""},
-		{"in-process work aborts", "0.5.21", forceChannelYAML, ledger(1, 2, 0), nil, 1, errForceInProcess, 1, "FORCE_IN_PROCESS: 1 in-process calls"},
-		{"unverifiable records abort", "0.5.21", forceChannelYAML, ledger(0, 2, 3), nil, 1, errForceUnverifiable, 1, "FORCE_UNVERIFIABLE: 3 unverifiable records"},
-		{"reader reports unavailable", "0.5.21", forceChannelYAML, []byte(`{"error":"ledger_unavailable"}`), nil, 1, errOCIActivityUnavailable, 1, "Task occupancy is unavailable"},
-		{"exec failure retries", "0.5.21", forceChannelYAML, nil, errors.New("exec failed"), 1, errForceHandoverRetry, 1, ""},
-		{"unknown version", "0.5.20", forceChannelYAML, ledger(0, 1, 0), nil, 1, errForceUnsupported, 0, "FORCE_UNSUPPORTED: running version 0.5.20"},
-		{"no activity declaration", "0.5.21", "schema_version: 1\nchannel_id: higgsfield\n", ledger(0, 1, 0), nil, 1, errForceUnsupported, 0, "FORCE_UNSUPPORTED: running release does not declare channel activity"},
-		{"no ready replica", "0.5.21", forceChannelYAML, ledger(1, 1, 0), nil, 0, nil, 0, ""},
+	for name, run := range map[string]func(*handoverStub) *channelActivityDeclaration{
+		"no activity declaration": func(s *handoverStub) *channelActivityDeclaration {
+			return forceUpgradeHandover(context.Background(), forceRelease("0.5.21", "schema_version: 1\nchannel_id: higgsfield\n"), forceTarget(), operation, s.env())
+		},
+		"no ready replica": func(s *handoverStub) *channelActivityDeclaration {
+			s.ready = 0
+			return forceUpgradeHandover(context.Background(), forceRelease("0.5.21", forceChannelYAML), forceTarget(), operation, s.env())
+		},
+		"image mcp uses its own drain": func(s *handoverStub) *channelActivityDeclaration {
+			target := forceTarget()
+			target.AppID = "image-mcp"
+			return forceUpgradeHandover(context.Background(), forceRelease("0.2.113", forceChannelYAML), target, operation, s.env())
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stub := &handoverStub{ready: tc.ready, output: tc.output, execErr: tc.execErr, replies: map[string]handoverReply{}}
-			d, err := forceUpgradeHandover(context.Background(), forceRelease(tc.version, tc.yaml), forceTarget(), operation, stub.env())
-			if !errors.Is(err, tc.want) || (err == nil) != (tc.want == nil) || d != nil {
-				t.Fatalf("unexpected ledger outcome: held=%v err=%v", d != nil, err)
-			}
-			if len(stub.ledger) != tc.reads || (tc.reads == 1 && stub.ledger[0] != "verdantflare-app/higgsfield-channel/gateway") {
-				t.Fatalf("unexpected ledger reads %v", stub.ledger)
-			}
-			if strings.Contains(stub.actions(), "release") {
-				t.Fatal("ledger mode has no hold to release")
-			}
-			if tc.prefix != "" {
-				result, ok := channelActivityResult(err)
-				if !ok || !strings.HasPrefix(result.Message, tc.prefix) {
-					t.Fatalf("unexpected result %+v", result)
-				}
-			}
-		})
-	}
-	stub := &handoverStub{ready: 1, output: ledger(0, 1, 0), replies: map[string]handoverReply{}}
-	target := forceTarget()
-	target.AppID = "image-mcp"
-	if _, err := forceUpgradeHandover(context.Background(), forceRelease("0.5.21", forceChannelYAML), target, operation, stub.env()); !errors.Is(err, errForceUnsupported) || len(stub.calls) != 0 {
-		t.Fatal("Image MCP must keep its own admission drain", err)
-	}
-}
-
-func TestForceUpgradeLedgerOutputIsStrict(t *testing.T) {
-	for _, raw := range []string{
-		`{"schema_version":1,"in_process":0,"recoverable":1,"unverifiable":0}`,
-		`{"schema_version":2,"in_process":0,"recoverable":1,"unverifiable":0,"stages":{}}`,
-		`{"schema_version":1,"in_process":-1,"recoverable":1,"unverifiable":0,"stages":{}}`,
-		`{"schema_version":1,"in_process":0,"recoverable":1,"unverifiable":0,"stages":{},"records":[]}`,
-		`{"schema_version":1,"in_process":0,"recoverable":1,"unverifiable":0,"stages":{"":1}}`,
-		`not json`,
-	} {
-		if _, err := parseForceLedger([]byte(raw)); !errors.Is(err, errOCIActivityUnavailable) {
-			t.Fatal("malformed ledger output accepted:", raw)
+		stub := &handoverStub{ready: 1, replies: map[string]handoverReply{"hold": held(0, 0, 0)}}
+		if d := run(stub); d != nil || len(stub.calls) != 0 {
+			t.Fatalf("%s must hold nothing: held=%v calls=%q", name, d != nil, stub.actions())
 		}
-	}
-	counts, err := parseForceLedger([]byte("{\"in_process\": 0, \"recoverable\": 1, \"schema_version\": 1, \"stages\": {\"submission_unknown\": 1}, \"unverifiable\": 0}\r\n"))
-	if err != nil || counts.Recoverable != 1 || counts.Stages["submission_unknown"] != 1 {
-		t.Fatal("valid ledger output rejected", err)
 	}
 }
 
@@ -328,15 +251,17 @@ func TestForceUpgradeReleasesHoldWhenHelmFails(t *testing.T) {
 		t.Fatalf("successful Helm keeps the hold until rollout is Ready: err=%v calls=%q", err, stub.actions())
 	}
 
-	stub = &handoverStub{ready: 1, replies: map[string]handoverReply{"hold": held(2, 0, 0), "release": openReply}}
+	// In-process work is reported but still reaches Helm.
+	stub = &handoverStub{ready: 1, replies: map[string]handoverReply{"hold": held(2, 0, 1), "release": openReply}}
 	applied = 0
-	if err := runForceUpgrade(context.Background(), forceRelease("0.5.30", forceChannelYAML), forceTarget(), operation, stub.env(), func() error { applied++; return nil }); !errors.Is(err, errForceInProcess) || applied != 0 {
-		t.Fatal("in-process work must not reach Helm", err)
+	if err := runForceUpgrade(context.Background(), forceRelease("0.5.30", forceChannelYAML), forceTarget(), operation, stub.env(), func() error { applied++; return nil }); err != nil || applied != 1 {
+		t.Fatal("in-process work must not block a force upgrade", err)
 	}
 
-	stub = &handoverStub{ready: 1, output: []byte(`{"in_process":0,"recoverable":1,"schema_version":1,"stages":{"submission_unknown":1},"unverifiable":0}`), replies: map[string]handoverReply{}}
+	// Without a handover endpoint nothing is held, so a Helm failure releases nothing.
+	stub = &handoverStub{ready: 1, replies: map[string]handoverReply{}}
 	if err := runForceUpgrade(context.Background(), forceRelease("0.5.21", forceChannelYAML), forceTarget(), operation, stub.env(), func() error { return helmErr }); !errors.Is(err, helmErr) || stub.actions() != "hold" {
-		t.Fatalf("ledger mode has no hold to release: err=%v calls=%q", err, stub.actions())
+		t.Fatalf("no hold to release: err=%v calls=%q", err, stub.actions())
 	}
 }
 
@@ -384,36 +309,31 @@ func TestForceUpgradeStepResults(t *testing.T) {
 		return &Kubernetes{Client: fake.NewSimpleClientset(deployed.DeepCopy()), Charts: h}
 	}
 
-	for _, tc := range []struct {
-		failure error
-		code    string
-		prefix  string
-	}{
-		{fmt.Errorf("%w: 1 in-process calls", errForceInProcess), "CONFLICT", "FORCE_IN_PROCESS: 1 in-process calls"},
-		{fmt.Errorf("%w: 2 unverifiable records", errForceUnverifiable), "CONFLICT", "FORCE_UNVERIFIABLE: 2 unverifiable records"},
-		{fmt.Errorf("%w: running version 0.5.20 has neither an upgrade handover endpoint nor a trusted ledger reader", errForceUnsupported), "CONFLICT", "FORCE_UNSUPPORTED:"},
-		{fmt.Errorf("%w: trusted ledger reader reported no classification", errOCIActivityUnavailable), "SERVICE_UNAVAILABLE", "Task occupancy is unavailable"},
-	} {
-		helm := &forceLifecycleProbe{failure: tc.failure}
-		result, err := newDriver(helm).stepOCIChart(ctx, target, "upgrade", operation, "station", "org")
-		if err != nil || result.Status != "failed" || result.Code != tc.code || !strings.HasPrefix(result.Message, tc.prefix) || helm.operation != operation {
-			t.Fatalf("unexpected force step result %+v %v operation=%q", result, err, helm.operation)
-		}
-	}
-	for _, retry := range []error{errForceHandoverDraining, fmt.Errorf("%w: unreachable", errForceHandoverRetry)} {
-		result, err := newDriver(&forceLifecycleProbe{failure: retry}).stepOCIChart(ctx, target, "upgrade", operation, "station", "org")
-		if err != nil || result.Status != "running" {
-			t.Fatalf("draining or unreachable handover must retry the same operation: %+v %v", result, err)
-		}
+	// Unreadable occupancy surfaced by Helm keeps its ordinary failure mapping.
+	helm := &forceLifecycleProbe{failure: fmt.Errorf("%w: activity unavailable", errOCIActivityUnavailable)}
+	result, err := newDriver(helm).stepOCIChart(ctx, target, "upgrade", operation, "station", "org")
+	if err != nil || result.Status != "failed" || result.Code != "SERVICE_UNAVAILABLE" || helm.operation != operation {
+		t.Fatalf("unexpected force step result %+v %v operation=%q", result, err, helm.operation)
 	}
 
-	// Image MCP keeps its own drain protocol and never reaches Helm in force mode.
+	// Image MCP force upgrades pass the force gate and continue to the Image
+	// task-store binding (absent here) instead of FORCE_UNSUPPORTED.
 	image := target
 	image.AppID = "image-mcp"
-	helm := &forceLifecycleProbe{}
-	result, _ := newDriver(helm).stepOCIChart(ctx, image, "upgrade", operation, "station", "org")
-	if result.Code != "CONFLICT" || !strings.HasPrefix(result.Message, "FORCE_UNSUPPORTED:") || helm.ensured != 0 {
-		t.Fatalf("force Image upgrade must be unsupported: %+v", result)
+	imageLive := deployed.DeepCopy()
+	imageLive.Annotations[appKey] = "image-mcp"
+	helm = &forceLifecycleProbe{}
+	result, _ = (&Kubernetes{Client: fake.NewSimpleClientset(imageLive), Charts: helm}).stepOCIChart(ctx, image, "upgrade", operation, "station", "org")
+	if result.Code != "SERVICE_UNAVAILABLE" || strings.HasPrefix(result.Message, "FORCE_UNSUPPORTED") || !strings.Contains(result.Message, "persistent task store") {
+		t.Fatalf("force Image upgrade must reach the managed replacement checks: %+v", result)
+	}
+
+	// Force mode never combines with recovery or adoption.
+	recovery := target
+	recovery.RecoveryBaselineID = "baseline"
+	helm = &forceLifecycleProbe{}
+	if result, _ := newDriver(helm).stepOCIChart(ctx, recovery, "upgrade", operation, "station", "org"); result.Code != "CONFLICT" || !strings.HasPrefix(result.Message, "FORCE_UNSUPPORTED:") || helm.ensured != 0 {
+		t.Fatalf("force recovery must be unsupported: %+v", result)
 	}
 
 	// The hold is released only after the target rollout is Ready.
@@ -452,73 +372,26 @@ func TestForceUpgradeStepResults(t *testing.T) {
 	ordinary := target
 	ordinary.ForceUpgrade, ordinary.ForceBasisOperationID = false, ""
 	helm = &forceLifecycleProbe{failure: fmt.Errorf("%w: 2 in-flight calls", errOCIInstallationBusy)}
-	result, err := newDriver(helm).stepOCIChart(ctx, ordinary, "upgrade", operation, "station", "org")
+	result, err = newDriver(helm).stepOCIChart(ctx, ordinary, "upgrade", operation, "station", "org")
 	if err != nil || result.Code != "CONFLICT" || !strings.HasPrefix(result.Message, "INSTALLATION_BUSY: application has in-flight calls (2 in-flight calls)") || helm.operation != "" {
 		t.Fatalf("ordinary busy upgrade changed: %+v %v", result, err)
 	}
 }
 
-func TestForceLedgerPodRequiresVerifiedRunningContainer(t *testing.T) {
-	ctx := context.Background()
-	reader := forceLedgerReaders["higgsfield@0.5.21"]
-	readOnly := true
-	labels := map[string]string{"app.kubernetes.io/name": "higgsfield-channel"}
-	container := corev1.Container{Name: "gateway", Image: "example/higgsfield:v0.5.21", SecurityContext: &corev1.SecurityContext{ReadOnlyRootFilesystem: &readOnly},
-		VolumeMounts: []corev1.VolumeMount{{Name: "state", MountPath: "/data/higgsfield"}, {Name: "tmp", MountPath: "/tmp"}}}
-	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "verdantflare-app", Name: "higgsfield-channel", UID: "deployment-uid"},
-		Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{Containers: []corev1.Container{container}}}}}
-	yes := true
-	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "verdantflare-app", Name: "higgsfield-channel-abc", UID: "rs-uid",
-		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID, Controller: &yes}}}}
-	pod := func(mutate func(*corev1.Pod)) *corev1.Pod {
-		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "verdantflare-app", Name: "higgsfield-channel-abc-1", Labels: labels,
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &yes}}},
-			Spec:   corev1.PodSpec{Containers: []corev1.Container{*container.DeepCopy()}},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "gateway", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
-		if mutate != nil {
-			mutate(p)
-		}
-		return p
-	}
-	name, err := forceLedgerPod(ctx, fake.NewSimpleClientset(d, rs, pod(nil)), "verdantflare-app", "higgsfield-channel", reader)
-	if err != nil || name != "higgsfield-channel-abc-1" {
-		t.Fatal("verified pod rejected", err)
-	}
-	for label, mutate := range map[string]func(*corev1.Pod){
-		"image drift":       func(p *corev1.Pod) { p.Spec.Containers[0].Image = "example/other:latest" },
-		"command override":  func(p *corev1.Pod) { p.Spec.Containers[0].Command = []string{"sh"} },
-		"writable root":     func(p *corev1.Pod) { p.Spec.Containers[0].SecurityContext = nil },
-		"missing state":     func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts = p.Spec.Containers[0].VolumeMounts[1:] },
-		"not running":       func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending },
-		"container waiting": func(p *corev1.Pod) { p.Status.ContainerStatuses[0].State = corev1.ContainerState{} },
-		"foreign owner":     func(p *corev1.Pod) { p.OwnerReferences[0].UID = "other" },
-	} {
-		if _, err := forceLedgerPod(ctx, fake.NewSimpleClientset(d, rs, pod(mutate)), "verdantflare-app", "higgsfield-channel", reader); err == nil {
-			t.Fatal("unverified ledger pod accepted:", label)
-		}
-	}
-	second := pod(nil)
-	second.Name = "higgsfield-channel-abc-2"
-	if _, err := forceLedgerPod(ctx, fake.NewSimpleClientset(d, rs, pod(nil), second), "verdantflare-app", "higgsfield-channel", reader); err == nil {
-		t.Fatal("ambiguous ledger pod accepted")
-	}
-}
-
 func TestForceUpgradeFinishSkipsReleaseWithoutHold(t *testing.T) {
-	ledgerOutput := []byte(`{"in_process":0,"recoverable":1,"schema_version":1,"stages":{"submission_unknown":1},"unverifiable":0}`)
 	// A lifecycle without Kubernetes access: reaching the release path fails,
 	// so a nil error proves the release was skipped.
 	bare := &HelmLifecycle{}
 
-	ledgerOp := uuid.NewString()
-	stub := &handoverStub{ready: 1, output: ledgerOutput, replies: map[string]handoverReply{}}
-	if err := runForceUpgrade(context.Background(), forceRelease("0.5.21", forceChannelYAML), forceTarget(), ledgerOp, stub.env(), func() error { return nil }); err != nil {
+	noHoldOp := uuid.NewString()
+	stub := &handoverStub{ready: 1, replies: map[string]handoverReply{}}
+	if err := runForceUpgrade(context.Background(), forceRelease("0.5.21", forceChannelYAML), forceTarget(), noHoldOp, stub.env(), func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := bare.FinishForceUpgrade(context.Background(), forceTarget(), ledgerOp); err != nil {
-		t.Fatal("trusted ledger mode took no hold and must not attempt a release:", err)
+	if err := bare.FinishForceUpgrade(context.Background(), forceTarget(), noHoldOp); err != nil {
+		t.Fatal("a channel without handover took no hold and must not attempt a release:", err)
 	}
-	if _, ok := forceHolds.Load(ledgerOp); ok {
+	if _, ok := forceHolds.Load(noHoldOp); ok {
 		t.Fatal("skipped release must forget the operation")
 	}
 

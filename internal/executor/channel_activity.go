@@ -187,7 +187,7 @@ func channelActivityResult(err error) (Result, bool) {
 	switch {
 	case errors.Is(err, errOCIInstallationBusy):
 		return failed("CONFLICT", "INSTALLATION_BUSY: application has in-flight calls ("+strings.TrimPrefix(err.Error(), errOCIInstallationBusy.Error()+": ")+"); upgrade was not executed"), true
-	case errors.Is(err, errForceInProcess), errors.Is(err, errForceUnverifiable), errors.Is(err, errForceUnsupported):
+	case errors.Is(err, errForceUnsupported):
 		return failed("CONFLICT", err.Error()+"; upgrade was not executed"), true
 	case errors.Is(err, errOCIActivityUnavailable):
 		return failed("SERVICE_UNAVAILABLE", "Task occupancy is unavailable ("+strings.TrimPrefix(err.Error(), errOCIActivityUnavailable.Error()+": ")+"); upgrade was not executed"), true
