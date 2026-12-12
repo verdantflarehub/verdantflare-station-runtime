@@ -408,3 +408,23 @@ func TestForceUpgradeFinishSkipsReleaseWithoutHold(t *testing.T) {
 		t.Fatal("an operation unknown after a Runtime restart must fall back to a release attempt")
 	}
 }
+
+func TestForceUpgradeImageReleaseWithoutHold(t *testing.T) {
+	operation := uuid.NewString()
+	force := Target{AppID: "image-mcp", ForceUpgrade: true}
+	busy := fmt.Errorf("%w: Image upgrade admission conflict", errOCIInstallationBusy)
+	if err := finishImageAdmission(busy, force, operation); err != nil {
+		t.Fatal("a force drain that never held must not block completion", err)
+	}
+	retry := fmt.Errorf("%w: unreachable", errImageUpgradeAdmissionRetry)
+	if err := finishImageAdmission(retry, force, operation); !errors.Is(err, errImageUpgradeAdmissionRetry) {
+		t.Fatal("transport failures must still be retried", err)
+	}
+	ordinary := Target{AppID: "image-mcp"}
+	if err := finishImageAdmission(busy, ordinary, operation); !errors.Is(err, errOCIInstallationBusy) {
+		t.Fatal("ordinary upgrades keep the strict release", err)
+	}
+	if err := finishImageAdmission(nil, force, operation); err != nil {
+		t.Fatal(err)
+	}
+}

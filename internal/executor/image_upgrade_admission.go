@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path"
 	"reflect"
@@ -165,7 +166,19 @@ func (h *HelmLifecycle) FinishImageUpgrade(ctx context.Context, t Target, statio
 	if !reflect.DeepEqual(binding, t.ImageUpgrade.helmValues()) {
 		return errors.New("Image upgrade task volume changed before its admission gate could be released")
 	}
-	return imageUpgradeAdmission(ctx, t.Deployment.Namespace, t.ImageUpgrade.operation, "release", defaultChannelActivityProbe())
+	return finishImageAdmission(imageUpgradeAdmission(ctx, t.Deployment.Namespace, t.ImageUpgrade.operation, "release", defaultChannelActivityProbe()), t, t.ImageUpgrade.operation)
+}
+
+// finishImageAdmission maps the release result. A force upgrade drains once
+// without waiting, so its admission may never reach held; Image MCP then
+// answers conflict or expired, and the time-limited drain reopens admission on
+// its own. Only transport failures are retried for a force upgrade.
+func finishImageAdmission(err error, t Target, operation string) error {
+	if err != nil && t.ForceUpgrade && errors.Is(err, errOCIInstallationBusy) {
+		slog.Info("force_upgrade_image_release_skipped", "operation_id", operation, "reason", err.Error())
+		return nil
+	}
+	return err
 }
 
 func imageTaskStore(d *appsv1.Deployment, requireCredential bool) (imageTaskStoreBinding, error) {
