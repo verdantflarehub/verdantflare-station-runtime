@@ -84,6 +84,7 @@ type Collector struct {
 	lastErr              atomic.Value
 	seq                  atomic.Int64
 	prevHash             string
+	metrics              containerMetrics
 }
 
 func (c *Collector) now() time.Time {
@@ -445,6 +446,8 @@ func (c *Collector) CaptureOnce(ctx context.Context) (CollectorSample, error) {
 
 	nextSeq := c.seq.Load() + 1
 	now := c.now()
+	// Per-container VRAM for Prometheus is independent of the audit chain; publish as soon as attribution succeeded.
+	c.metrics.publish(c.NodeUID, now, AggregateContainerVRAM(nvmlSnap, procs))
 	sample := CollectorSample{
 		CollectorSeq: nextSeq,
 		NodeUID:      c.NodeUID,
@@ -530,6 +533,11 @@ func (c *Collector) CaptureOnce(ctx context.Context) (CollectorSample, error) {
 }
 
 func (c *Collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/metrics" {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_ = c.metrics.writePrometheus(w)
+		return
+	}
 	if r.Method != http.MethodGet || r.URL.Path != "/healthz" {
 		w.WriteHeader(http.StatusNotFound)
 		return
