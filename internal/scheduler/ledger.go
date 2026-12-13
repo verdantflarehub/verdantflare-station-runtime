@@ -1271,11 +1271,30 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 		fit      cardFitResult
 		bypassID string
 	}
+	gate, err := loadHoldGate(ctx, tx, s.StationID, req.HolderAppID)
+	if err != nil {
+		return LeaseDecision{}, err
+	}
 	evals := make([]candidateEval, 0, len(candidateCards))
 	for _, c := range candidateCards {
 		acc := computeCardAccounting(*c, leases, residencies, leaseID)
 		var bypassID string
-		fit := evaluateWarmCardFit(*c, acc, leasesByID, leases, residencies, req, leaseID, now, maxAge, &bypassID)
+		evalCard := *c
+		// A reservation left by another app's queued lease on a card now closed to that app is void.
+		if r := evalCard.ReservedByLeaseID; r != nil && *r != "" {
+			if holder, ok := leasesByID[*r]; ok {
+				if _, closed := gate.forApp(holder.HolderAppID).block(evalCard.GPUUUID); closed {
+					evalCard.ReservedByLeaseID = nil
+				}
+			}
+		}
+		fit := evaluateWarmCardFit(evalCard, acc, leasesByID, leases, residencies, req, leaseID, now, maxAge, &bypassID)
+		if hb, blocked := gate.block(c.GPUUUID); blocked {
+			fit.ImmediateFit = false
+			fit.DrainingFit = false
+			fit.BlockingReason = hb.Reason
+			fit.BlockingHolder = hb.HoldID
+		}
 		if quotaBlocked {
 			fit.ImmediateFit = false
 			fit.DrainingFit = false
@@ -1285,7 +1304,7 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 	}
 
 	// Check if there is an earlier queued lease with higher/equal priority on the same candidate set that has not yet been admitted (FIFO + D5-2).
-	earlierHeadRow := findEarlierBlockingQueueHead(leases, leaseID, req.PriorityClass, candidateCards)
+	earlierHeadRow := findEarlierBlockingQueueHead(leases, leaseID, req.PriorityClass, holdOpenCandidates(candidateCards, gate), cards, holdGateLoader(gate))
 	if earlierHeadRow != nil && !quotaBlocked {
 		if priorityRank(req.PriorityClass) <= priorityRank(earlierHeadRow.Priority) {
 			for i := range evals {
@@ -1500,6 +1519,9 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 		// Head-of-line queued task: try atomic full-set reservation (P-B: ALL req.CardCount cards must be unreserved, else reserve 0 cards!).
 		var freeReservationCards []*cardLockState
 		for _, ev := range evals {
+			if _, closed := gate.block(ev.card.GPUUUID); closed {
+				continue // never reserve a card closed by an exclusive hold
+			}
 			if ev.card.AdmissionMode == AdmissionActive && ev.card.State == "ready" &&
 				ev.card.TelemetrySampledAt != nil && now.Sub(*ev.card.TelemetrySampledAt) <= maxAge &&
 				(ev.card.ReservedByLeaseID == nil || *ev.card.ReservedByLeaseID == "" || *ev.card.ReservedByLeaseID == leaseID) {
@@ -1647,7 +1669,9 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 	return decision, nil
 }
 
-func findEarlierBlockingQueueHead(leases []activeLeaseRow, selfLeaseID, selfPriority string, candidates []*cardLockState) *activeLeaseRow {
+// Cards closed by an exclusive hold are removed from both sides first, so a request
+// waiting only for a held card never blocks work that can run on another card.
+func findEarlierBlockingQueueHead(leases []activeLeaseRow, selfLeaseID, selfPriority string, candidates []*cardLockState, allCards []cardLockState, gateFor func(app string) holdGate) *activeLeaseRow {
 	candSet := make(map[string]bool, len(candidates))
 	for _, c := range candidates {
 		candSet[c.GPUUUID] = true
@@ -1660,17 +1684,25 @@ func findEarlierBlockingQueueHead(leases []activeLeaseRow, selfLeaseID, selfPrio
 		if l.State != "queued" && l.State != "draining" {
 			continue
 		}
-		if len(l.CandidateGPUUUIDs) > 0 {
-			overlaps := false
-			for _, g := range l.CandidateGPUUUIDs {
-				if candSet[g] {
-					overlaps = true
-					break
-				}
+		wanted := l.CandidateGPUUUIDs
+		if len(wanted) == 0 {
+			for _, c := range allCards {
+				wanted = append(wanted, c.GPUUUID)
 			}
-			if !overlaps {
+		}
+		gate := gateFor(l.HolderAppID)
+		overlaps := false
+		for _, g := range wanted {
+			if _, closed := gate.block(g); closed {
 				continue
 			}
+			if candSet[g] {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			continue
 		}
 		return l
 	}

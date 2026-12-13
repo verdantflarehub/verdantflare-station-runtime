@@ -109,6 +109,8 @@ func scanJSONValue(d *json.Decoder, depth int) error {
 
 type Handler struct {
 	Service *Service
+	// Ext serves the exclusive-hold and lease-administration routes (internal/leasemgmt).
+	Ext ExtensionHandler
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -129,7 +131,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := r.URL.Path
-	if caller.ServiceAccount && path != leasePathPrefix && !strings.HasPrefix(path, leasePathPrefix+"/") {
+	if caller.ServiceAccount && path != leasePathPrefix && !strings.HasPrefix(path, leasePathPrefix+"/") && !isHoldPath(path) {
 		writeMappedError(w, ErrForbiddenCaller)
 		return
 	}
@@ -139,6 +141,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeMappedError(w, ErrForbiddenCaller)
 			return
 		}
+	}
+	if h.Ext != nil && h.Ext.ServeScheduler(w, r, caller) {
+		return
 	}
 	switch {
 	case r.Method == http.MethodPost && (path == "/internal/v1/gpu-guard/seal" || path == "/internal/v1/gpu-guard/reclaim"):

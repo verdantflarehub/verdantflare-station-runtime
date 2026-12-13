@@ -23,6 +23,7 @@ import (
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/computepolicy"
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/executor"
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/instances"
+	"github.com/verdantflarehub/verdantflare-station-runtime/internal/leasemgmt"
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/modelcache"
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/releasebinding"
 	"github.com/verdantflarehub/verdantflare-station-runtime/internal/scheduler"
@@ -611,9 +612,15 @@ func run() int {
 		}
 		recCancel()
 
+		var leaseExt scheduler.ExtensionHandler
+		if gpuSvc != nil {
+			leaseSvc := newLeaseManagement(gpuSvc, driver.Client, logger)
+			leaseExt = leasemgmt.Handler{Service: leaseSvc}
+			go leaseSvc.Run(ctx, 10*time.Second)
+		}
 		gpuSchedulerServer = &http.Server{
 			Addr:              gpuAddr,
-			Handler:           runtimeControlMux(scheduler.Handler{Service: gpuSvc}, operatorEngineHandler(driver, pool, station, gpuSvc, logger)),
+			Handler:           runtimeControlMux(scheduler.Handler{Service: gpuSvc, Ext: leaseExt}, operatorEngineHandler(driver, pool, station, gpuSvc, logger)),
 			ReadHeaderTimeout: 3 * time.Second,
 			ReadTimeout:       15 * time.Second,
 			WriteTimeout:      25 * time.Second,

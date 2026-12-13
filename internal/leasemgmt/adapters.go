@@ -1,0 +1,117 @@
+package leasemgmt
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/verdantflarehub/verdantflare-station-runtime/internal/telemetry"
+)
+
+// KubePodKiller deletes pods by UID inside the configured namespaces.
+type KubePodKiller struct {
+	Client     kubernetes.Interface
+	Namespaces []string
+}
+
+func (k KubePodKiller) DeletePodByUID(ctx context.Context, podUID string) error {
+	podUID = strings.TrimSpace(podUID)
+	if podUID == "" || k.Client == nil {
+		return nil
+	}
+	for _, ns := range k.Namespaces {
+		pods, err := k.Client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return err
+		}
+		for _, p := range pods.Items {
+			if string(p.UID) != podUID {
+				continue
+			}
+			uid := types.UID(podUID)
+			err := k.Client.CoreV1().Pods(ns).Delete(ctx, p.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// promQuerier is the subset of telemetry.PromClient used here.
+type promQuerier interface {
+	QueryScalar(ctx context.Context, promQL string) (float64, bool, error)
+	QueryRange(ctx context.Context, promQL string, start, end time.Time, step time.Duration) ([]telemetry.Point, error)
+}
+
+// PromPeaks reads card VRAM from the collector's per-container metric and falls back to
+// DCGM whole-card usage when the card has processes whose NVML memory is unavailable.
+type PromPeaks struct {
+	Prom promQuerier
+}
+
+func promLabel(v string) string {
+	return strconv.Quote(v)
+}
+
+func containerSum(gpu string) string {
+	return fmt.Sprintf(`sum(station_gpu_container_vram_mib{gpu_uuid=%s})`, promLabel(gpu))
+}
+
+func dcgmUsed(gpu string) string {
+	return fmt.Sprintf(`max(DCGM_FI_DEV_FB_USED{UUID=%s})`, promLabel(gpu))
+}
+
+func (p PromPeaks) unknownProcesses(ctx context.Context, gpu string, window time.Duration) bool {
+	q := fmt.Sprintf(`max_over_time(sum(station_gpu_container_vram_unknown_processes{gpu_uuid=%s})[%ds:15s])`, promLabel(gpu), int64(window/time.Second))
+	v, ok, err := p.Prom.QueryScalar(ctx, q)
+	return err == nil && ok && v > 0
+}
+
+func (p PromPeaks) CardPeak(ctx context.Context, gpu string, since, now time.Time) (int64, bool, error) {
+	window := now.Sub(since)
+	if window < time.Minute {
+		window = time.Minute
+	}
+	if window > 7*24*time.Hour {
+		window = 7 * 24 * time.Hour
+	}
+	base := containerSum(gpu)
+	if p.unknownProcesses(ctx, gpu, window) {
+		base = dcgmUsed(gpu)
+	}
+	q := fmt.Sprintf(`max_over_time(%s[%ds:15s])`, base, int64(window/time.Second))
+	if !now.IsZero() && time.Since(now) > time.Minute {
+		q += fmt.Sprintf(" @ %d", now.Unix())
+	}
+	v, ok, err := p.Prom.QueryScalar(ctx, q)
+	if err != nil || !ok || math.IsNaN(v) {
+		return 0, false, err
+	}
+	return int64(math.Ceil(v)), true, nil
+}
+
+func (p PromPeaks) CardSeries(ctx context.Context, gpu string, from, to time.Time) ([]UsagePoint, error) {
+	base := containerSum(gpu)
+	if p.unknownProcesses(ctx, gpu, to.Sub(from)) {
+		base = dcgmUsed(gpu)
+	}
+	pts, err := p.Prom.QueryRange(ctx, base, from, to, time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]UsagePoint, 0, len(pts))
+	for _, pt := range pts {
+		out = append(out, UsagePoint{At: pt.At, MiB: int64(math.Ceil(pt.Value))})
+	}
+	return out, nil
+}
