@@ -2,7 +2,6 @@ package executor
 
 import (
 	"context"
-	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -83,7 +82,7 @@ func TestAppCenterRuntimeDatabaseDeleteUsesStoredBindingAfterResourcesDisappear(
 	service := app.Services[0].DeepCopy()
 	mark(&service.ObjectMeta, bound, command.StationId, command.OrganizationId)
 	client := fake.NewSimpleClientset(live, service)
-	cacheKey := app.AppID + "@" + app.Version + "@sha256:" + hex.EncodeToString(app.Hash[:])
+	cacheKey := app.AppID + "@" + app.Version + "@" + request.Guard.ReleaseDigest + "@" + request.Guard.TemplateDigest
 	fresh := func(targets map[string]Target) *Service {
 		return &Service{Pool: pool, StationID: command.StationId, Targets: targets, Charts: &OCIChartSource{cache: map[string]Target{cacheKey: app}}, Driver: &Kubernetes{Client: client, Charts: deletingChartFixture{client}}}
 	}

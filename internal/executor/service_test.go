@@ -144,7 +144,10 @@ func TestOrphanedExecutionReapedAfterCoreTimeoutOrExpiry(t *testing.T) {
 
 	// Insert matching Core app_operations row in status='running'.
 	reqHash := make([]byte, 32)
-	if _, e := p.Exec(ctx, `INSERT INTO station.app_operations(operation_id,request_id,user_id,organization_id,station_id,app_id,app_version,action,status,phase,idempotency_key,request_hash) VALUES($1,'req-1',$2,$3,$4,$5,$6,$7,'running','starting','idemp-key-0001',$8)`,
+	if _, e := p.Exec(ctx, `INSERT INTO station.app_operations(
+		operation_id,request_id,user_id,organization_id,station_id,app_id,app_version,action,
+		status,phase,idempotency_key,request_hash,accepted_at,deadline_at)
+		VALUES($1,'req-1',$2,$3,$4,$5,$6,$7,'running','starting','idemp-key-0001',$8,now(),now()+interval '180 seconds')`,
 		in.OperationId, in.UserId, in.OrganizationId, in.StationId, in.AppId, in.AppVersion, in.Action, reqHash); e != nil {
 		t.Fatal(e)
 	}
