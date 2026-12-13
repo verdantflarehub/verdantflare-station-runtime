@@ -777,16 +777,37 @@ func (s *Service) TerminateLease(ctx context.Context, caller scheduler.CallerIde
 	if err != nil {
 		return err
 	}
+	cancelled := false
 	err = s.Locker.InCardLock(ctx, func(ctx context.Context, ct *scheduler.CardTx) error {
 		var state, app, pod string
-		var gpus []string
-		err := ct.Tx.QueryRow(ctx, `SELECT state, pod_uid, holder_app_id, gpu_uuids
-			FROM station.gpu_resource_leases WHERE station_id=$1 AND lease_id=$2 FOR UPDATE`, s.StationID, leaseID).Scan(&state, &pod, &app, &gpus)
+		var gpus, reserved []string
+		err := ct.Tx.QueryRow(ctx, `SELECT state, pod_uid, holder_app_id, gpu_uuids, reserved_gpu_uuids
+			FROM station.gpu_resource_leases WHERE station_id=$1 AND lease_id=$2 FOR UPDATE`, s.StationID, leaseID).Scan(&state, &pod, &app, &gpus, &reserved)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		// A queued task has no worker to stop: people manage the queue, so the
+		// administrator simply removes it and the holder sees it ended on its next poll.
+		if state == "queued" || state == "draining" {
+			if _, err := ct.CancelQueuedLease(ctx, leaseID, "LEASE_ADMIN_CANCELLED_QUEUED"); err != nil {
+				return err
+			}
+			eventGPU := ""
+			if len(reserved) > 0 {
+				eventGPU = reserved[0]
+			} else if cards := ct.Cards(); len(cards) > 0 {
+				eventGPU = cards[0].GPUUUID
+			}
+			payload := actorPayload(caller, actor)
+			payload["holder_app_id"] = app
+			payload["reason"] = strings.TrimSpace(req.Reason)
+			cancelled = true
+			return ct.AppendEvent(ctx, eventGPU, scheduler.CardEvent{
+				EntityType: "lease", EntityID: leaseID, FromState: state, ToState: "expired", ReasonCode: "LEASE_ADMIN_CANCELLED_QUEUED", Payload: payload,
+			})
 		}
 		if !containsString(liveLeaseStates, state) || len(gpus) == 0 || strings.TrimSpace(pod) == "" {
 			return ErrConflict
@@ -799,7 +820,7 @@ func (s *Service) TerminateLease(ctx context.Context, caller scheduler.CallerIde
 			EntityType: "lease", EntityID: leaseID, FromState: state, ToState: state, ReasonCode: "LEASE_ADMIN_TERMINATED", Payload: payload,
 		})
 	})
-	if err != nil {
+	if err != nil || cancelled {
 		return err
 	}
 	return s.terminateLease(ctx, leaseID)

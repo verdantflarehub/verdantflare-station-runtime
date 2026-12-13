@@ -23,7 +23,11 @@ import (
 
 const (
 	// CP1 locked constants (D1-A, D2a-1, D2b-1, D3-2, D4-2, D5-2, D6-1, D7-1, D8-1).
-	DefaultCardHeadroomMiB   int64         = 2048
+	DefaultCardHeadroomMiB int64 = 2048
+	// QueuedLeaseNoTimeout: a queued or draining lease does not time out; people
+	// manage the queue (2026-12-13 Mengsk). Only a vanished pod or an
+	// administrator cancel ends it. Granting switches to the normal TTL.
+	QueuedLeaseNoTimeout                   = 100 * 365 * 24 * time.Hour
 	ExclusiveCardHeadroomMiB int64         = 1024
 	DefaultDriverOverheadMiB int64         = 607
 	DefaultSoftEvictDeadline int64         = 10000

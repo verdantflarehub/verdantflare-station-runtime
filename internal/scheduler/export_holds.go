@@ -35,6 +35,36 @@ func holdCapacity(card cardLockState) int64 {
 	return card.TotalVRAMMiB - overhead - card.QuarantinedMiB - DefaultCardHeadroomMiB
 }
 
+// CancelQueuedLease ends a queued or draining lease on an administrator's request:
+// it releases any card reservation and marks the lease expired, so the holder's
+// next poll sees it ended. It returns the holder app, or ErrLeaseInactive when the
+// lease is no longer waiting.
+func (c *CardTx) CancelQueuedLease(ctx context.Context, leaseID, reason string) (string, error) {
+	var state, app string
+	err := c.Tx.QueryRow(ctx, `SELECT state, holder_app_id FROM station.gpu_resource_leases
+		WHERE lease_id = $1 FOR UPDATE`, leaseID).Scan(&state, &app)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrLeaseNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if state != "queued" && state != "draining" {
+		return app, ErrLeaseInactive
+	}
+	stationID := ""
+	if len(c.cards) > 0 {
+		stationID = c.cards[0].StationID
+	}
+	if err := clearLeaseReservationsTx(ctx, c.Tx, stationID, leaseID, c.cards, "", reason); err != nil {
+		return app, err
+	}
+	_, err = c.Tx.Exec(ctx, `UPDATE station.gpu_resource_leases
+		SET state = 'expired', blocking_reason = 'admin_cancelled', expires_at = now(), version = version + 1, updated_at = now()
+		WHERE lease_id = $1`, leaseID)
+	return app, err
+}
+
 // CardEvent is one audit row appended to a card's event chain.
 type CardEvent struct {
 	EntityType string // "hold", "lease" or "admin"

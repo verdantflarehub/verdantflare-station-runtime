@@ -435,8 +435,8 @@ func verifyChains(t *testing.T, pool *pgxpool.Pool) {
 }
 
 // T4.1 findings: an unpinned worker that actually runs on a held card must not be
-// rebound onto it, and a queued lease stays alive while its holder keeps polling.
-func TestHoldRebindGateAndQueuedRenewalDB(t *testing.T) {
+// rebound onto it, and a queued lease waits until people remove it.
+func TestHoldRebindGateAndQueueWithoutTimeoutDB(t *testing.T) {
 	fix := setupHoldDB(t)
 	ctx := context.Background()
 	world := scheduler.CallerIdentity{AppID: "world-stage-ue5", Kind: scheduler.CallerConsumer}
@@ -473,35 +473,29 @@ func TestHoldRebindGateAndQueuedRenewalDB(t *testing.T) {
 		t.Fatalf("bind on the granted card must still work: %v", err)
 	}
 
-	// Queued renewal: a lease that can only use the held card queues; the holder's
-	// polls keep it alive past the 90 s queue TTL, admin reads do not.
+	// Queue without timeout (2026-12-13 Mengsk): a lease that can only use the held
+	// card stays queued however long nobody polls; an administrator cancel ends it.
 	q := fix.acquire(t, "app-video", []string{"GPU-0000"}, "")
 	if q.State != "queued" || q.BlockingReason != scheduler.HoldBlockingReason {
 		t.Fatalf("lease limited to the held card must queue: %+v", q)
 	}
-	for i := 0; i < 3; i++ {
-		fix.advance(t, 60*time.Second)
-		if _, err := fix.sched.GetLease(ctx, videoCaller, q.LeaseID); err != nil {
-			t.Fatalf("holder poll %d: %v", i, err)
-		}
-		fix.reconcile(t)
-		if st, _ := fix.leaseState(t, q.LeaseID); st != "queued" {
-			t.Fatalf("polled queued lease must stay queued after %ds, got %s", 60*(i+1), st)
-		}
-	}
-	fix.advance(t, 60*time.Second)
-	if _, err := fix.sched.GetLease(ctx, adminCaller, q.LeaseID); err != nil {
-		t.Fatalf("admin read: %v", err)
-	}
-	fix.advance(t, 31*time.Second)
+	fix.advance(t, 2*time.Hour)
 	fix.reconcile(t)
-	if st, _ := fix.leaseState(t, q.LeaseID); st != "expired" {
-		t.Fatalf("an unpolled queued lease must expire one TTL after the last holder poll, got %s", st)
+	if st, _ := fix.leaseState(t, q.LeaseID); st != "queued" {
+		t.Fatalf("an unpolled queued lease must not time out, got %s", st)
 	}
-	if _, err := fix.sched.GetLease(ctx, videoCaller, q.LeaseID); err != nil {
-		t.Fatalf("poll after expiry: %v", err)
+	if err := fix.lm.TerminateLease(ctx, adminCaller, q.LeaseID, ActionRequest{ActorUserID: "Mengsk", Reason: "人工清理排队"}); err != nil {
+		t.Fatalf("admin cancel of a queued lease: %v", err)
 	}
-	if st, _ := fix.leaseState(t, q.LeaseID); st != "expired" {
-		t.Fatalf("a poll must not revive an expired lease, got %s", st)
+	if st, reason := fix.leaseState(t, q.LeaseID); st != "expired" || reason != "admin_cancelled" {
+		t.Fatalf("cancelled queued lease: %s/%s", st, reason)
+	}
+	d, err := fix.sched.GetLease(ctx, videoCaller, q.LeaseID)
+	if err != nil || d.State != "expired" {
+		t.Fatalf("holder must see its cancelled lease as ended: %+v %v", d, err)
+	}
+	var cancelEvents int
+	if err := fix.pool.QueryRow(ctx, `SELECT count(*) FROM station.gpu_scheduler_events WHERE entity_id=$1 AND reason_code='LEASE_ADMIN_CANCELLED_QUEUED'`, q.LeaseID).Scan(&cancelEvents); err != nil || cancelEvents != 1 {
+		t.Fatalf("cancel must be audited once: %d %v", cancelEvents, err)
 	}
 }

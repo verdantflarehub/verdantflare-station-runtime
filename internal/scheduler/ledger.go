@@ -1549,7 +1549,7 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 			existingBlockHolder == blockHolder {
 			return s.loadDecisionTx(ctx, tx, leaseID, cards)
 		}
-		queuedExpires := expiresAt
+		queuedExpires := now.Add(QueuedLeaseNoTimeout)
 		if isAutoPromote {
 			queuedExpires = existingExpiresAt
 		}
@@ -1578,7 +1578,7 @@ func (s *Service) acquireInternal(ctx context.Context, caller CallerIdentity, ra
 			req.PodUID, req.ContainerID, req.BootID, req.IdempotencyKey, reqHash,
 			req.CandidateGPUUUIDs, reservedGPUs, req.CardCount, req.K8sSlotsRequired,
 			req.PeakBudgetMiB, req.StartupFreeMinMiB, req.HeadroomOverrideMiB, fence,
-			req.PriorityClass, targetState, blockReason, blockHolder, initCacheRaw, expiresAt,
+			req.PriorityClass, targetState, blockReason, blockHolder, initCacheRaw, now.Add(QueuedLeaseNoTimeout),
 		); err != nil {
 			return LeaseDecision{}, err
 		}
