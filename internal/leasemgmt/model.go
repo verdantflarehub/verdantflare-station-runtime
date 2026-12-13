@@ -30,6 +30,8 @@ var (
 	ErrNotFound  = errors.New("not found")
 	ErrConflict  = errors.New("conflict")
 	ErrVersion   = errors.New("version conflict")
+	// ErrCapacity: the hold budget can never be admitted on the chosen card.
+	ErrCapacity = errors.New("insufficient card capacity")
 )
 
 // Hold is one exclusive card hold as served to callers.

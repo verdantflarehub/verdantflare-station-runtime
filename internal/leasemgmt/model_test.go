@@ -40,26 +40,51 @@ func TestWindowsOverlap(t *testing.T) {
 }
 
 func TestChooseCard(t *testing.T) {
-	cards := []scheduler.LockedCard{{GPUUUID: "GPU-1", GPUIndex: 1}, {GPUUUID: "GPU-0", GPUIndex: 0}}
+	cards := []scheduler.LockedCard{{GPUUUID: "GPU-1", GPUIndex: 1, HoldCapacityMiB: 29952}, {GPUUUID: "GPU-0", GPUIndex: 0, HoldCapacityMiB: 29952}}
 	start := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 	end := start.Add(time.Hour)
-	c, err := chooseCard(cards, nil, "", start, &end)
+	c, err := chooseCard(cards, nil, "", 8192, start, &end)
 	if err != nil || c.GPUUUID != "GPU-0" {
 		t.Fatalf("lowest index first: %+v %v", c, err)
 	}
 	open := []Hold{{GPUUUID: "GPU-0", StartAt: start.Add(-time.Hour)}}
-	c, err = chooseCard(cards, open, "", start, &end)
+	c, err = chooseCard(cards, open, "", 8192, start, &end)
 	if err != nil || c.GPUUUID != "GPU-1" {
 		t.Fatalf("skip card with overlapping open hold: %+v %v", c, err)
 	}
-	if _, err := chooseCard(cards, open, "GPU-0", start, &end); !errors.Is(err, ErrConflict) {
+	if _, err := chooseCard(cards, open, "GPU-0", 8192, start, &end); !errors.Is(err, ErrConflict) {
 		t.Fatalf("preferred card overlap must conflict: %v", err)
 	}
-	if _, err := chooseCard(cards, open, "GPU-X", start, &end); !errors.Is(err, ErrInvalid) {
+	if _, err := chooseCard(cards, open, "GPU-X", 8192, start, &end); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("unknown preferred card must be invalid: %v", err)
 	}
 	both := append(open, Hold{GPUUUID: "GPU-1", StartAt: start})
-	if _, err := chooseCard(cards, both, "", start, &end); !errors.Is(err, ErrConflict) {
+	if _, err := chooseCard(cards, both, "", 8192, start, &end); !errors.Is(err, ErrConflict) {
 		t.Fatalf("both cards taken must conflict: %v", err)
+	}
+}
+
+// T4 S5: GPU 0 carried 1024 MiB of quarantined memory, so a 29492 MiB stage hold
+// could never be admitted there; card choice must skip it rather than pick by index.
+func TestChooseCardSkipsCardsThatCannotFitBudget(t *testing.T) {
+	cards := []scheduler.LockedCard{
+		{GPUUUID: "GPU-0", GPUIndex: 0, HoldCapacityMiB: 32607 - 607 - 1024 - 2048},
+		{GPUUUID: "GPU-1", GPUIndex: 1, HoldCapacityMiB: 32607 - 607 - 2048},
+	}
+	start := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	c, err := chooseCard(cards, nil, "", 29492, start, &end)
+	if err != nil || c.GPUUUID != "GPU-1" {
+		t.Fatalf("budget 29492 must skip quarantined GPU-0: %+v %v", c, err)
+	}
+	if _, err := chooseCard(cards, nil, "GPU-0", 29492, start, &end); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("preferred card too small must be ErrCapacity: %v", err)
+	}
+	busy := []Hold{{GPUUUID: "GPU-1", StartAt: start}}
+	if _, err := chooseCard(cards, busy, "", 29492, start, &end); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("only free card too small must be ErrCapacity: %v", err)
+	}
+	if c, err := chooseCard(cards, busy, "", 8192, start, &end); err != nil || c.GPUUUID != "GPU-0" {
+		t.Fatalf("small budget still fits GPU-0: %+v %v", c, err)
 	}
 }

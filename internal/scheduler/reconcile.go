@@ -1373,10 +1373,30 @@ func (s *Service) GetLease(ctx context.Context, caller CallerIdentity, leaseID s
 		return LeaseDecision{}, err
 	}
 	if dec.State == "queued" || dec.State == "draining" {
+		// The queue TTL is a liveness check on the holder. A holder polling its own
+		// queued lease is alive, so the poll renews the TTL; only an abandoned lease
+		// expires. Admin reads are observation and never renew. An already expired
+		// lease is not revived.
+		if caller.Kind != CallerAdmin {
+			if err := s.renewQueuedLease(ctx, leaseID); err != nil {
+				return LeaseDecision{}, err
+			}
+		}
 		s.PromoteQueuedLeases(ctx, dec.NodeUID)
 		return loadOnce()
 	}
 	return dec, nil
+}
+
+func (s *Service) renewQueuedLease(ctx context.Context, leaseID string) error {
+	now := s.now()
+	_, err := s.Pool.Exec(ctx, `
+		UPDATE station.gpu_resource_leases
+		   SET expires_at = GREATEST(expires_at, $3)
+		 WHERE station_id = $1 AND lease_id = $2
+		   AND state IN ('queued', 'draining') AND expires_at > $4
+	`, s.StationID, leaseID, now.Add(time.Duration(DefaultLeaseTTLSeconds)*time.Second), now)
+	return err
 }
 
 func (s *Service) ListLeases(ctx context.Context, caller CallerIdentity, holderAppID string) ([]LeaseDecision, error) {
@@ -2278,9 +2298,19 @@ func (s *Service) BindTarget(ctx context.Context, caller CallerIdentity, leaseID
 			leasesByID[leases[i].LeaseID] = &leases[i]
 		}
 		maxAge := s.maxTelemetryAge()
+		// Rebinding follows the same exclusive-hold rule as admission: a worker that is
+		// not pinned to its granted GPU must not be moved onto a card held for another
+		// application (or, for a holder, off its own held card).
+		gate, err := loadHoldGate(ctx, tx, s.StationID, holderApp)
+		if err != nil {
+			return LeaseDecision{}, err
+		}
 		for _, g := range actualGPUs {
 			if slices.Contains(sortedCurGPUs, g) {
 				continue
+			}
+			if _, blocked := gate.block(g); blocked {
+				return LeaseDecision{}, ErrCardHeldExclusive
 			}
 			c := cardByUUID[g]
 			acc := computeCardAccounting(*c, leases, residencies, leaseID)

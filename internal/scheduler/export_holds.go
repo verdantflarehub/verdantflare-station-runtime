@@ -21,6 +21,18 @@ type LockedCard struct {
 	GPUUUID      string
 	GPUIndex     int
 	TotalVRAMMiB int64
+	// HoldCapacityMiB is the largest peak budget one holder could ever be admitted
+	// with on this card: total minus driver overhead, quarantined memory and the
+	// default admission headroom.
+	HoldCapacityMiB int64
+}
+
+func holdCapacity(card cardLockState) int64 {
+	overhead := card.DriverOverheadMiB
+	if overhead <= 0 {
+		overhead = DefaultDriverOverheadMiB
+	}
+	return card.TotalVRAMMiB - overhead - card.QuarantinedMiB - DefaultCardHeadroomMiB
 }
 
 // CardEvent is one audit row appended to a card's event chain.
@@ -44,7 +56,7 @@ type CardTx struct {
 func (c *CardTx) Cards() []LockedCard {
 	out := make([]LockedCard, 0, len(c.cards))
 	for _, card := range c.cards {
-		out = append(out, LockedCard{NodeUID: card.NodeUID, GPUUUID: card.GPUUUID, GPUIndex: card.GPUIndex, TotalVRAMMiB: card.TotalVRAMMiB})
+		out = append(out, LockedCard{NodeUID: card.NodeUID, GPUUUID: card.GPUUUID, GPUIndex: card.GPUIndex, TotalVRAMMiB: card.TotalVRAMMiB, HoldCapacityMiB: holdCapacity(card)})
 	}
 	return out
 }

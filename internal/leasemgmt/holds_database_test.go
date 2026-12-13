@@ -433,3 +433,75 @@ func verifyChains(t *testing.T, pool *pgxpool.Pool) {
 		}
 	}
 }
+
+// T4.1 findings: an unpinned worker that actually runs on a held card must not be
+// rebound onto it, and a queued lease stays alive while its holder keeps polling.
+func TestHoldRebindGateAndQueuedRenewalDB(t *testing.T) {
+	fix := setupHoldDB(t)
+	ctx := context.Background()
+	world := scheduler.CallerIdentity{AppID: "world-stage-ue5", Kind: scheduler.CallerConsumer}
+	imgCaller := scheduler.CallerIdentity{AppID: "app-image", Kind: scheduler.CallerConsumer}
+	videoCaller := scheduler.CallerIdentity{AppID: "app-video", Kind: scheduler.CallerConsumer}
+	adminCaller := scheduler.CallerIdentity{AppID: "station-admin", Kind: scheduler.CallerAdmin}
+
+	h, err := fix.lm.Create(ctx, world, CreateRequest{IdempotencyKey: "rebind-hold", BudgetMiB: 8192, PreferredGPUUUID: "GPU-0000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fix.tick(t)
+	if h, _ = fix.lm.Get(ctx, world, h.HoldID, false); h.State != StateActive {
+		t.Fatalf("hold should be active: %+v", h)
+	}
+
+	// Rebind gate: the image lease is granted GPU-0001 but its worker reports GPU-0000.
+	img := fix.acquire(t, "app-image", nil, "")
+	if img.GPUUUID != "GPU-0001" {
+		t.Fatalf("foreign lease should be granted GPU-0001: %+v", img)
+	}
+	bind := func(key, gpu string) error {
+		_, err := fix.sched.BindTarget(ctx, imgCaller, img.LeaseID, scheduler.BindTargetRequest{
+			IdempotencyKey: key, FencingToken: img.FencingToken,
+			PodUID: "11111111-2222-3333-4444-555555555555", ContainerID: strings.Repeat("a", 64), BootID: "boot-1",
+			ActualGPUUUIDs: []string{gpu},
+		})
+		return err
+	}
+	if err := bind("rebind-into-held", "GPU-0000"); !errors.Is(err, scheduler.ErrCardHeldExclusive) {
+		t.Fatalf("rebind onto a card held for another app must be refused: %v", err)
+	}
+	if err := bind("bind-granted", "GPU-0001"); err != nil {
+		t.Fatalf("bind on the granted card must still work: %v", err)
+	}
+
+	// Queued renewal: a lease that can only use the held card queues; the holder's
+	// polls keep it alive past the 90 s queue TTL, admin reads do not.
+	q := fix.acquire(t, "app-video", []string{"GPU-0000"}, "")
+	if q.State != "queued" || q.BlockingReason != scheduler.HoldBlockingReason {
+		t.Fatalf("lease limited to the held card must queue: %+v", q)
+	}
+	for i := 0; i < 3; i++ {
+		fix.advance(t, 60*time.Second)
+		if _, err := fix.sched.GetLease(ctx, videoCaller, q.LeaseID); err != nil {
+			t.Fatalf("holder poll %d: %v", i, err)
+		}
+		fix.reconcile(t)
+		if st, _ := fix.leaseState(t, q.LeaseID); st != "queued" {
+			t.Fatalf("polled queued lease must stay queued after %ds, got %s", 60*(i+1), st)
+		}
+	}
+	fix.advance(t, 60*time.Second)
+	if _, err := fix.sched.GetLease(ctx, adminCaller, q.LeaseID); err != nil {
+		t.Fatalf("admin read: %v", err)
+	}
+	fix.advance(t, 31*time.Second)
+	fix.reconcile(t)
+	if st, _ := fix.leaseState(t, q.LeaseID); st != "expired" {
+		t.Fatalf("an unpolled queued lease must expire one TTL after the last holder poll, got %s", st)
+	}
+	if _, err := fix.sched.GetLease(ctx, videoCaller, q.LeaseID); err != nil {
+		t.Fatalf("poll after expiry: %v", err)
+	}
+	if st, _ := fix.leaseState(t, q.LeaseID); st != "expired" {
+		t.Fatalf("a poll must not revive an expired lease, got %s", st)
+	}
+}

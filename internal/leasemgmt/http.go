@@ -32,6 +32,8 @@ func writeErr(w http.ResponseWriter, err error) {
 		status, code = http.StatusForbidden, "FORBIDDEN"
 	case errors.Is(err, ErrNotFound):
 		status, code = http.StatusNotFound, "NOT_FOUND"
+	case errors.Is(err, ErrCapacity):
+		status, code = http.StatusConflict, "INSUFFICIENT_CARD_CAPACITY"
 	case errors.Is(err, ErrVersion):
 		status, code = http.StatusConflict, "VERSION_CONFLICT"
 	case errors.Is(err, ErrConflict):

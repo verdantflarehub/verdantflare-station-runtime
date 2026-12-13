@@ -452,6 +452,8 @@ func writeMappedError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, "CUTOVER_BLOCKED", err.Error())
 	case errors.Is(err, ErrAppStopped):
 		writeJSONError(w, http.StatusConflict, "APP_STOPPED", "application is stopped or desired state is unavailable; new GPU leases are blocked")
+	case errors.Is(err, ErrCardHeldExclusive):
+		writeJSONError(w, http.StatusConflict, "CARD_HELD_EXCLUSIVE", "the worker runs on a GPU held exclusively for another application; pin the worker to its granted GPU")
 	case errors.Is(err, ErrTopologyUnsatisfied):
 		writeJSONError(w, http.StatusUnprocessableEntity, "TOPOLOGY_UNSATISFIABLE", "requested GPU topology cannot be satisfied on node")
 	case errors.Is(err, ErrNodeStateUnknown):

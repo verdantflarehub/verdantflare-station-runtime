@@ -151,8 +151,10 @@ func (s *Service) Suggest(ctx context.Context, holderAppID, configKey string) (S
 	return Suggestion{BudgetMiB: suggestBudget(*peak), PeakMiB: peak, Measured: true}, nil
 }
 
-// chooseCard picks the preferred card, else the card with fewest overlapping open holds.
-func chooseCard(cards []scheduler.LockedCard, open []Hold, preferred string, start time.Time, deadline *time.Time) (scheduler.LockedCard, error) {
+// chooseCard picks the preferred card, else the lowest-index card with no overlapping
+// open hold whose capacity can admit the budget. A card that can never fit the
+// budget (for example because of quarantined memory) is never chosen.
+func chooseCard(cards []scheduler.LockedCard, open []Hold, preferred string, budget int64, start time.Time, deadline *time.Time) (scheduler.LockedCard, error) {
 	overlaps := func(gpu string) int {
 		n := 0
 		for _, h := range open {
@@ -168,6 +170,9 @@ func chooseCard(cards []scheduler.LockedCard, open []Hold, preferred string, sta
 				if overlaps(c.GPUUUID) > 0 {
 					return scheduler.LockedCard{}, ErrConflict
 				}
+				if budget > c.HoldCapacityMiB {
+					return scheduler.LockedCard{}, ErrCapacity
+				}
 				return c, nil
 			}
 		}
@@ -175,10 +180,19 @@ func chooseCard(cards []scheduler.LockedCard, open []Hold, preferred string, sta
 	}
 	sorted := append([]scheduler.LockedCard(nil), cards...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].GPUIndex < sorted[j].GPUIndex })
+	tooSmall := false
 	for _, c := range sorted {
-		if overlaps(c.GPUUUID) == 0 {
-			return c, nil
+		if overlaps(c.GPUUUID) != 0 {
+			continue
 		}
+		if budget > c.HoldCapacityMiB {
+			tooSmall = true
+			continue
+		}
+		return c, nil
+	}
+	if tooSmall {
+		return scheduler.LockedCard{}, ErrCapacity
 	}
 	return scheduler.LockedCard{}, ErrConflict
 }
@@ -267,7 +281,7 @@ func (s *Service) Create(ctx context.Context, caller scheduler.CallerIdentity, r
 		if err != nil {
 			return err
 		}
-		card, err := chooseCard(ct.Cards(), open, strings.TrimSpace(req.PreferredGPUUUID), start, deadline)
+		card, err := chooseCard(ct.Cards(), open, strings.TrimSpace(req.PreferredGPUUUID), budget, start, deadline)
 		if err != nil {
 			return err
 		}
@@ -425,6 +439,9 @@ func (s *Service) Patch(ctx context.Context, caller scheduler.CallerIdentity, ho
 			}
 		}
 		card, _ := ct.Card(next.GPUUUID)
+		if next.BudgetMiB > card.HoldCapacityMiB {
+			return ErrCapacity
+		}
 		out, err = scanHold(ct.Tx.QueryRow(ctx, `UPDATE station.gpu_card_holds
 			SET budget_mib=$3, deadline_at=$4, gpu_uuid=$5, node_uid=$6, preferred_gpu_uuid=$7,
 			    budget_measured = budget_measured AND budget_mib=$3, version=version+1, updated_at=now()
