@@ -63,6 +63,9 @@ func promLabel(v string) string {
 	return strconv.Quote(v)
 }
 
+// peakStep matches the [window:15s] subquery resolution used for peaks.
+const peakStep = 15 * time.Second
+
 func containerSum(gpu string) string {
 	return fmt.Sprintf(`sum(station_gpu_container_vram_mib{gpu_uuid=%s})`, promLabel(gpu))
 }
@@ -78,9 +81,13 @@ func (p PromPeaks) unknownProcesses(ctx context.Context, gpu string, window time
 }
 
 func (p PromPeaks) CardPeak(ctx context.Context, gpu string, since, now time.Time) (int64, bool, error) {
-	window := now.Sub(since)
-	if window < time.Minute {
-		window = time.Minute
+	// Measure only the hold's own window. Each subquery step reads the latest sample
+	// at or before it, so start one step after activation: earlier steps could still
+	// see the previous tenant's memory draining from the card. A window shorter than
+	// one step waits for the next refresh instead of being widened into the past.
+	window := now.Sub(since.Add(peakStep))
+	if window < peakStep {
+		return 0, false, nil
 	}
 	if window > 7*24*time.Hour {
 		window = 7 * 24 * time.Hour
@@ -101,6 +108,11 @@ func (p PromPeaks) CardPeak(ctx context.Context, gpu string, since, now time.Tim
 }
 
 func (p PromPeaks) CardSeries(ctx context.Context, gpu string, from, to time.Time) ([]UsagePoint, error) {
+	// Same rule as CardPeak: the first point must not read the previous tenant's samples.
+	from = from.Add(peakStep)
+	if !to.After(from) {
+		return nil, nil
+	}
 	base := containerSum(gpu)
 	if p.unknownProcesses(ctx, gpu, to.Sub(from)) {
 		base = dcgmUsed(gpu)
