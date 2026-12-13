@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const unboundQuarantineCharged = "unbound_quarantine_charged"
+
 type unboundSamplePair struct {
 	Sample1BootID string `json:"sample_1_boot_id,omitempty"`
 	Sample1ID     int64  `json:"sample_1_id,omitempty"`
@@ -26,7 +28,7 @@ type unboundEvalDecision struct {
 	CapExpiresAt        bool
 	UnboundDeadlineSeal bool
 	CardUnknown         bool
-	QuarantineLeak      int64
+	QuarantineDeltaMiB  int64
 	VerifiedFreeByID    map[string]int64
 	UpdatedReclaimProof map[string]any
 }
@@ -41,7 +43,11 @@ func isEligibleUnboundLease(l activeLeaseRow) bool {
 	if strings.TrimSpace(l.PodUID) != "" || strings.TrimSpace(l.ContainerID) != "" || strings.TrimSpace(l.BootID) != "" {
 		return false
 	}
-	if l.State != "leased" && l.State != "running" && l.State != "reconciling" && l.State != "reclaiming" {
+	if l.State == "quarantined" {
+		if _, sealed := hasUnboundSeal(l.ReclaimProof); !sealed {
+			return false
+		}
+	} else if l.State != "leased" && l.State != "running" && l.State != "reconciling" && l.State != "reclaiming" {
 		return false
 	}
 	if len(l.ResponseCache) > 0 {
@@ -236,6 +242,9 @@ func evaluateUnboundLeaseReconcile(
 	}
 
 	proof := cloneProofMap(l.ReclaimProof)
+	// A transient UNKNOWN_NODE_STATE moves the lease back to reconciling.
+	// Persist ownership across that transition instead of inferring it from state.
+	charged := proof[unboundQuarantineCharged] == true
 
 	// Gate 1: First-time seal. Advance min_fencing_token past lease.FencingToken, persist unbound_sealed_at,
 	// cap expires_at to seal_at if sealed early due to UNBOUND_BIND_DEADLINE, and wait for post-seal telemetry.
@@ -300,12 +309,17 @@ func evaluateUnboundLeaseReconcile(
 		}
 		if vRes.UnkillableDState {
 			storeUnboundSamples(proof, nil)
+			var delta int64
+			if !charged && l.State != "quarantined" {
+				delta = l.PeakBudgetMiB
+				proof[unboundQuarantineCharged] = true
+			}
 			return unboundEvalDecision{
 				Handled:             true,
 				TargetState:         "quarantined",
 				Reason:              "UNKILLABLE_D_STATE_QUARANTINED",
 				BumpFence:           true,
-				QuarantineLeak:      l.PeakBudgetMiB,
+				QuarantineDeltaMiB:  delta,
 				UpdatedReclaimProof: proof,
 			}
 		}
@@ -382,7 +396,13 @@ func evaluateUnboundLeaseReconcile(
 	}
 
 	// Gate 5: Both consecutive post-grace samples verified 0 total compute processes & <= 1024 MiB used VRAM.
+	var delta int64
+	if charged {
+		delta = -l.PeakBudgetMiB
+		delete(proof, unboundQuarantineCharged)
+	}
 	return unboundEvalDecision{
+		QuarantineDeltaMiB:  delta,
 		Handled:             true,
 		TargetState:         "expired",
 		Reason:              ReasonReconciledUnboundIdleGPU,

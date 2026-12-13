@@ -271,3 +271,35 @@ func TestUnboundLeaseFiveGatesAndBindDeadlineUnit(t *testing.T) {
 		t.Fatal("Gate 5 violation: must never reuse RECONCILED_TERMINATED")
 	}
 }
+
+func TestUnboundQuarantineRecovery(t *testing.T) {
+	now := time.Now().UTC()
+	l := activeLeaseRow{State: "reconciling", GPUUUIDs: []string{"gpu"}, PeakBudgetMiB: 1024, ExpiresAt: now.Add(-time.Minute), ReclaimProof: map[string]any{"unbound_sealed_at": now.Add(-time.Minute).Format(time.RFC3339Nano)}}
+	c := cardLockState{GPUUUID: "gpu", State: "ready", AdmissionMode: AdmissionActive, TotalVRAMMiB: 32607, DriverOverheadMiB: 607, MeasuredFreeVRAMMiB: 32110, MeasuredUsedVRAMMiB: 497, TelemetryBootID: "b", TelemetrySampledAt: &now}
+	fit := func() bool {
+		return evaluateCardFit(c, cardAccounting{}, nil, "", 29492, 29492, nil, PriorityHumanWake, now, DefaultMaxTelemetryAge, nil).ImmediateFit
+	}
+	step := func(res VerifyTerminatedResult, state string, balance int64) {
+		t.Helper()
+		c.TelemetrySampleID++
+		dec := evaluateUnboundLeaseReconcile(context.Background(), l, map[string]cardLockState{"gpu": c}, &fakeVerifier{defRes: res}, now, DefaultMaxTelemetryAge)
+		c.QuarantinedMiB += dec.QuarantineDeltaMiB
+		if dec.TargetState != state || c.QuarantinedMiB != balance {
+			t.Fatalf("got %s balance %d, want %s %d", dec.TargetState, c.QuarantinedMiB, state, balance)
+		}
+		l.State, l.ReclaimProof = dec.TargetState, dec.UpdatedReclaimProof
+	}
+	stuck := VerifyTerminatedResult{UnkillableDState: true}
+	idle := VerifyTerminatedResult{Verified: true, MeasuredFreeVRAMMiB: 32110, MeasuredUsedVRAMMiB: 497}
+	step(stuck, "quarantined", 1024)
+	step(VerifyTerminatedResult{ErrorCode: "UNKNOWN_NODE_STATE"}, "reconciling", 1024)
+	step(stuck, "quarantined", 1024)
+	step(idle, "reconciling", 1024)
+	if fit() {
+		t.Fatal("premature admission after one idle sample")
+	}
+	step(idle, "expired", 0)
+	if !fit() {
+		t.Fatal("29492 MiB should fit after recovery")
+	}
+}

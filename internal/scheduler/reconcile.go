@@ -3767,7 +3767,7 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 		unboundDeadlineSeal bool
 		updatedReclaimProof map[string]any
 		revokeAcked         bool
-		quarantineLeak      int64
+		quarantineDeltaMiB  int64
 		cardUnknown         bool
 		verifiedFreeByID    map[string]int64
 	}
@@ -3810,7 +3810,7 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 					unboundDeadlineSeal: ubDec.UnboundDeadlineSeal,
 					updatedReclaimProof: ubDec.UpdatedReclaimProof,
 					cardUnknown:         ubDec.CardUnknown,
-					quarantineLeak:      ubDec.QuarantineLeak,
+					quarantineDeltaMiB:  ubDec.QuarantineDeltaMiB,
 					verifiedFreeByID:    ubDec.VerifiedFreeByID,
 				})
 			}
@@ -3996,12 +3996,12 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			})
 		case anyDState:
 			outcomes = append(outcomes, leaseOutcome{
-				lease:          l,
-				targetState:    "quarantined",
-				reason:         "UNKILLABLE_D_STATE_QUARANTINED",
-				bumpFence:      true,
-				revokeAcked:    revokeAcked,
-				quarantineLeak: l.PeakBudgetMiB,
+				lease:              l,
+				targetState:        "quarantined",
+				reason:             "UNKILLABLE_D_STATE_QUARANTINED",
+				bumpFence:          true,
+				revokeAcked:        revokeAcked,
+				quarantineDeltaMiB: l.PeakBudgetMiB,
 			})
 		case allVerified:
 			terminal := "expired"
@@ -4128,8 +4128,11 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 					cards[i].StateReason = "UNKNOWN_NODE_STATE"
 					unknownCardInRound[cards[i].NodeUID+"|"+cards[i].GPUUUID] = true
 				}
-				if out.quarantineLeak > 0 && out.lease.State != "quarantined" {
-					cards[i].QuarantinedMiB += out.quarantineLeak
+				if out.quarantineDeltaMiB < 0 || out.lease.State != "quarantined" {
+					if cards[i].QuarantinedMiB+out.quarantineDeltaMiB < 0 {
+						return fmt.Errorf("quarantine balance underflow for lease %s", out.lease.LeaseID)
+					}
+					cards[i].QuarantinedMiB += out.quarantineDeltaMiB
 				}
 				cleanedAttr := cards[i].AttributedProcesses
 				if out.targetState == "expired" || out.targetState == "released" {

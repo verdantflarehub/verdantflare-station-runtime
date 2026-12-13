@@ -3522,6 +3522,26 @@ func TestUnboundLeaseFiveGateConvergenceAndBindDeadlineDB(t *testing.T) {
 		t.Fatalf("expected Heartbeat after seal to fail ErrFencingRevoked, got %v", err)
 	}
 
+	// A D-state charge must survive a lost observation without being applied twice.
+	idle := fix.verifier.defRes
+	assertBalance := func(want int64) {
+		t.Helper()
+		snap, err := fix.svc.Snapshot(ctx)
+		if err != nil || snap.Cards[1].QuarantinedMiB != want {
+			t.Fatalf("expected quarantine balance %d, got %+v (%v)", want, snap, err)
+		}
+	}
+	for _, res := range []VerifyTerminatedResult{
+		{UnkillableDState: true}, {ErrorCode: "UNKNOWN_NODE_STATE"}, {UnkillableDState: true},
+	} {
+		fix.verifier.defRes = res
+		if err := fix.svc.ReconcileRestart(ctx, RestartObservation{NodeUID: fix.nodeUID}); err != nil {
+			t.Fatal(err)
+		}
+		assertBalance(unboundDec.PeakBudgetMiB)
+	}
+	fix.verifier.defRes = idle
+
 	fix.advanceTime(16 * time.Second)
 	if err := fix.svc.ReportNodeTelemetry(ctx, nodeCaller, NodeTelemetryReport{
 		NodeUID:      fix.nodeUID,
@@ -3540,6 +3560,7 @@ func TestUnboundLeaseFiveGateConvergenceAndBindDeadlineDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	afterS1, err := fix.svc.GetLease(ctx, imgCaller, unboundDec.LeaseID)
+	assertBalance(unboundDec.PeakBudgetMiB)
 	if err != nil || afterS1.State != "reconciling" {
 		t.Fatalf("single post-grace sample must NOT expire lease, got %+v (%v)", afterS1, err)
 	}
@@ -3562,6 +3583,7 @@ func TestUnboundLeaseFiveGateConvergenceAndBindDeadlineDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	afterS2, err := fix.svc.GetLease(ctx, imgCaller, unboundDec.LeaseID)
+	assertBalance(0)
 	if err != nil || afterS2.State != "expired" {
 		t.Fatalf("expected lease expired after 2 consecutive idle samples, got %+v (%v)", afterS2, err)
 	}
