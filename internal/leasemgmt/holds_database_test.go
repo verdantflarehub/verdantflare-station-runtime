@@ -58,10 +58,10 @@ func (f *fakePods) has(uid string) bool {
 
 type fakePeaks struct{ peak int64 }
 
-func (f fakePeaks) CardPeak(context.Context, string, time.Time, time.Time) (int64, bool, error) {
+func (f fakePeaks) CardPeak(context.Context, string, []string, time.Time, time.Time) (int64, bool, error) {
 	return f.peak, true, nil
 }
-func (f fakePeaks) CardSeries(_ context.Context, _ string, from, _ time.Time) ([]UsagePoint, error) {
+func (f fakePeaks) CardSeries(_ context.Context, _ string, _ []string, from, _ time.Time) ([]UsagePoint, error) {
 	return []UsagePoint{{At: from, MiB: f.peak}}, nil
 }
 
@@ -355,6 +355,15 @@ func TestHoldLifecycleAdmissionForceClearAndDeadlineDB(t *testing.T) {
 	auto, err := fix.lm.Create(ctx, world, CreateRequest{IdempotencyKey: "stage-2", ConfigKey: "rev-1"})
 	if err != nil || auto.BudgetMiB != 25416 || !auto.BudgetMeasured {
 		t.Fatalf("auto budget from history: %+v %v", auto, err)
+	}
+	// A caller that passes the measured suggestion itself (World does) is marked measured too.
+	if _, err := fix.pool.Exec(ctx, `UPDATE station.gpu_card_holds SET state='cancelled', ended_at=now() WHERE hold_id=$1`, auto.HoldID); err != nil {
+		t.Fatal(err) // test-only shortcut to free the card for the next create
+	}
+	later := fix.clock().Add(48 * time.Hour)
+	explicit, err := fix.lm.Create(ctx, world, CreateRequest{IdempotencyKey: "stage-3", ConfigKey: "rev-1", BudgetMiB: 25416, StartAt: &later})
+	if err != nil || !explicit.BudgetMeasured {
+		t.Fatalf("explicit suggested budget must be marked measured: %+v %v", explicit, err)
 	}
 
 	// Every hold event sits on a card chain; chains stay intact.

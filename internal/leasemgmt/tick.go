@@ -207,7 +207,11 @@ func (s *Service) refreshPeaks(ctx context.Context, holds []Hold) {
 		if h.EndedAt != nil {
 			until = *h.EndedAt
 		}
-		peak, ok, err := s.Peaks.CardPeak(ctx, h.GPUUUID, *h.ActivatedAt, until)
+		pods, err := s.holderPods(ctx, h, *h.ActivatedAt)
+		if err != nil || len(pods) == 0 {
+			continue // nothing of the holder ran yet: stay unmeasured, never borrow others' usage
+		}
+		peak, ok, err := s.Peaks.CardPeak(ctx, h.GPUUUID, pods, *h.ActivatedAt, until)
 		if err != nil || !ok {
 			continue
 		}

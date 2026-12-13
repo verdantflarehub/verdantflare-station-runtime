@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -66,9 +67,22 @@ func promLabel(v string) string {
 // peakStep matches the [window:15s] subquery resolution used for peaks.
 const peakStep = 15 * time.Second
 
-func containerSum(gpu string) string {
-	return fmt.Sprintf(`sum(station_gpu_container_vram_mib{gpu_uuid=%s})`, promLabel(gpu))
+// containerSum sums the per-container VRAM of the given pods on the card. Pod UIDs
+// are Kubernetes UUIDs; anything else is dropped so the regex cannot be widened.
+func containerSum(gpu string, pods []string) string {
+	safe := make([]string, 0, len(pods))
+	for _, p := range pods {
+		if podUIDPattern.MatchString(p) {
+			safe = append(safe, p)
+		}
+	}
+	if len(safe) == 0 {
+		safe = append(safe, "none")
+	}
+	return fmt.Sprintf(`sum(station_gpu_container_vram_mib{gpu_uuid=%s,pod_uid=~%s})`, promLabel(gpu), promLabel(strings.Join(safe, "|")))
 }
+
+var podUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func dcgmUsed(gpu string) string {
 	return fmt.Sprintf(`max(DCGM_FI_DEV_FB_USED{UUID=%s})`, promLabel(gpu))
@@ -80,7 +94,7 @@ func (p PromPeaks) unknownProcesses(ctx context.Context, gpu string, window time
 	return err == nil && ok && v > 0
 }
 
-func (p PromPeaks) CardPeak(ctx context.Context, gpu string, since, now time.Time) (int64, bool, error) {
+func (p PromPeaks) CardPeak(ctx context.Context, gpu string, pods []string, since, now time.Time) (int64, bool, error) {
 	// Measure only the hold's own window. Each subquery step reads the latest sample
 	// at or before it, so start one step after activation: earlier steps could still
 	// see the previous tenant's memory draining from the card. A window shorter than
@@ -92,7 +106,7 @@ func (p PromPeaks) CardPeak(ctx context.Context, gpu string, since, now time.Tim
 	if window > 7*24*time.Hour {
 		window = 7 * 24 * time.Hour
 	}
-	base := containerSum(gpu)
+	base := containerSum(gpu, pods)
 	if p.unknownProcesses(ctx, gpu, window) {
 		base = dcgmUsed(gpu)
 	}
@@ -107,13 +121,13 @@ func (p PromPeaks) CardPeak(ctx context.Context, gpu string, since, now time.Tim
 	return int64(math.Ceil(v)), true, nil
 }
 
-func (p PromPeaks) CardSeries(ctx context.Context, gpu string, from, to time.Time) ([]UsagePoint, error) {
+func (p PromPeaks) CardSeries(ctx context.Context, gpu string, pods []string, from, to time.Time) ([]UsagePoint, error) {
 	// Same rule as CardPeak: the first point must not read the previous tenant's samples.
 	from = from.Add(peakStep)
 	if !to.After(from) {
 		return nil, nil
 	}
-	base := containerSum(gpu)
+	base := containerSum(gpu, pods)
 	if p.unknownProcesses(ctx, gpu, to.Sub(from)) {
 		base = dcgmUsed(gpu)
 	}

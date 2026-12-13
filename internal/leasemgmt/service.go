@@ -34,10 +34,11 @@ type LeaseSealer interface {
 
 // PeakSource reads measured VRAM from Prometheus.
 type PeakSource interface {
-	// CardPeak is the max of the card's per-container VRAM sum since `since`.
-	CardPeak(ctx context.Context, gpuUUID string, since, now time.Time) (int64, bool, error)
-	// CardSeries is the per-minute card VRAM for the detail curve.
-	CardSeries(ctx context.Context, gpuUUID string, from, to time.Time) ([]UsagePoint, error)
+	// CardPeak is the max, since `since`, of the VRAM summed over the given pods on
+	// the card (the holder's own pods; other apps' containers never count).
+	CardPeak(ctx context.Context, gpuUUID string, pods []string, since, now time.Time) (int64, bool, error)
+	// CardSeries is the per-minute VRAM of the same pods for the detail curve.
+	CardSeries(ctx context.Context, gpuUUID string, pods []string, from, to time.Time) ([]UsagePoint, error)
 }
 
 type Service struct {
@@ -137,6 +138,31 @@ func trimLen(v string, max int) (string, error) {
 }
 
 // Suggest returns the budget proposal from the latest closed hold with the same key.
+// holderPods lists the pods the holder app ran on the hold's card during [from, to],
+// taken from its task leases. Design 第 4 章: a hold's usage is the holder's own pods
+// on that card, so leftovers of other apps never inflate the measured peak.
+func (s *Service) holderPods(ctx context.Context, h Hold, from time.Time) ([]string, error) {
+	// Pods that were not running in the window simply have no samples there, so the
+	// set only needs to be bounded, not exact: the holder's recent leases on this card.
+	rows, err := s.Pool.Query(ctx, `SELECT pod_uid FROM station.gpu_resource_leases
+		WHERE station_id=$1 AND holder_app_id=$2 AND pod_uid <> '' AND $3 = ANY(gpu_uuids)
+		  AND created_at >= $4::timestamptz - interval '7 days'
+		GROUP BY pod_uid ORDER BY max(created_at) DESC LIMIT 200`, s.StationID, h.HolderAppID, h.GPUUUID, from)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var pod string
+		if err := rows.Scan(&pod); err != nil {
+			return nil, err
+		}
+		out = append(out, pod)
+	}
+	return out, rows.Err()
+}
+
 func (s *Service) Suggest(ctx context.Context, holderAppID, configKey string) (Suggestion, error) {
 	var peak *int64
 	err := s.Pool.QueryRow(ctx, `SELECT observed_peak_mib FROM station.gpu_card_holds
@@ -244,6 +270,12 @@ func (s *Service) Create(ctx context.Context, caller scheduler.CallerIdentity, r
 	}
 	budget := req.BudgetMiB
 	measured := false
+	if budget > 0 && configKey != "" {
+		// A caller that passes the measured suggestion (World does) gets the measured mark.
+		if sug, err := s.Suggest(ctx, holder, configKey); err == nil && sug.Measured && sug.BudgetMiB == budget {
+			measured = true
+		}
+	}
 	if budget <= 0 {
 		sug, err := s.Suggest(ctx, holder, configKey)
 		if err != nil {
@@ -374,8 +406,10 @@ func (s *Service) Get(ctx context.Context, caller scheduler.CallerIdentity, hold
 			from = *h.ActivatedAt
 		}
 		if to.After(from) {
-			if series, err := s.Peaks.CardSeries(ctx, h.GPUUUID, from, to); err == nil {
-				h.Series = series
+			if pods, err := s.holderPods(ctx, h, from); err == nil && len(pods) > 0 {
+				if series, err := s.Peaks.CardSeries(ctx, h.GPUUUID, pods, from, to); err == nil {
+					h.Series = series
+				}
 			}
 		}
 	}
