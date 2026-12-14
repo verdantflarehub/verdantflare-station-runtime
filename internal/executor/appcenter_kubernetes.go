@@ -46,10 +46,10 @@ func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operati
 	compatible := workloadCompatible(t, live)
 	if t.OCIChart != nil && action == "upgrade" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
-			upgradeImagesAllowed(live, t.Deployment)
+			ociChartUpgradeImagesAllowed(live, t.Deployment)
 	} else if t.OCIChart != nil && action == "delete" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
-			(sameImages(live, t.Deployment) || upgradeImagesAllowed(t.Deployment, live))
+			(sameImages(live, t.Deployment) || ociChartUpgradeImagesAllowed(t.Deployment, live))
 	}
 	if (live.DeletionTimestamp != nil && action != "delete") || !ownedWorkload(live.Annotations, t, station, org) || !compatible {
 		return false
@@ -66,9 +66,9 @@ func appCenterSubordinateMatches(t Target, wanted, live *appsv1.Deployment, acti
 	}
 	compatible := sameImages(live, wanted)
 	if t.OCIChart != nil && action == "upgrade" {
-		compatible = upgradeImagesAllowed(live, wanted)
+		compatible = ociChartUpgradeImagesAllowed(live, wanted)
 	} else if t.OCIChart != nil && action == "delete" {
-		compatible = sameImages(live, wanted) || upgradeImagesAllowed(wanted, live)
+		compatible = sameImages(live, wanted) || ociChartUpgradeImagesAllowed(wanted, live)
 	}
 	if (live.DeletionTimestamp != nil && action != "delete") || !ownedWorkload(live.Annotations, t, station, org) || !compatible {
 		return false
@@ -82,18 +82,38 @@ func appCenterSubordinateMatches(t Target, wanted, live *appsv1.Deployment, acti
 // Compare actual container versions rather than a potentially stale installation
 // or Helm version. Unknown image migrations require an explicit migration path.
 func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
+	return compareUpgradeContainerPairs(live, target, false)
+}
+
+// ociChartUpgradeImagesAllowed permits an OCI Chart upgrade to add new pinned
+// semantic-version containers (for example converging a subordinate engine into
+// the primary pod) while still requiring every existing container to remain
+// present in its group and upgrade monotonically without downgrades.
+func ociChartUpgradeImagesAllowed(live, target *appsv1.Deployment) bool {
+	return compareUpgradeContainerPairs(live, target, true)
+}
+
+func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bool) bool {
 	for _, pair := range [][2][]corev1.Container{
 		{live.Spec.Template.Spec.Containers, target.Spec.Template.Spec.Containers},
 		{live.Spec.Template.Spec.InitContainers, target.Spec.Template.Spec.InitContainers},
 	} {
-		if len(pair[0]) != len(pair[1]) {
+		if (!allowAdded && len(pair[0]) != len(pair[1])) || len(pair[1]) < len(pair[0]) {
 			return false
 		}
-		images := map[string]string{}
+		images := make(map[string]string, len(pair[1]))
 		for _, c := range pair[1] {
+			if c.Name == "" {
+				return false
+			}
+			if _, dup := images[c.Name]; dup {
+				return false
+			}
 			images[c.Name] = c.Image
 		}
+		existing := make(map[string]bool, len(pair[0]))
 		for _, c := range pair[0] {
+			existing[c.Name] = true
 			image, ok := images[c.Name]
 			if !ok {
 				return false
@@ -112,6 +132,15 @@ func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
 				}
 				if next[i] > current[i] {
 					break
+				}
+			}
+		}
+		if allowAdded {
+			for _, c := range pair[1] {
+				if !existing[c.Name] {
+					if _, _, ok := stableImageVersion(c.Image); !ok {
+						return false
+					}
 				}
 			}
 		}

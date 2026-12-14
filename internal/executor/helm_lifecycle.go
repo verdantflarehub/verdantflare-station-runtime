@@ -973,7 +973,7 @@ func uninstallPackageAllowed(current *release.Release, t Target) bool {
 	if err != nil {
 		return false
 	}
-	return sameImages(rendered, t.Deployment) || upgradeImagesAllowed(t.Deployment, rendered)
+	return sameImages(rendered, t.Deployment) || ociChartUpgradeImagesAllowed(t.Deployment, rendered)
 }
 
 func checkPVCRetention(manifest string) error {

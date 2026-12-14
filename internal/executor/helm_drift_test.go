@@ -219,6 +219,28 @@ func TestProtectedUpgradeRejectsDowngradeAndContainerGroupSwap(t *testing.T) {
 	if appCenterWorkloadMatches(target, live, "upgrade", "operation", "station", "org") {
 		t.Fatal("regular/init container identity swap was accepted")
 	}
+
+	// Converging a subordinate container (e.g. photocraft engine) into the primary
+	// OCI Chart Deployment is allowed when existing containers upgrade monotonically
+	// and newly added containers carry valid semantic image versions.
+	merged := live.DeepCopy()
+	merged.Spec.Template.Spec.Containers = []corev1.Container{
+		{Name: "app", Image: "example/app:v0.2.18"},
+		{Name: "engine", Image: "example/app:engine-v0.1.18"},
+	}
+	target.Deployment = merged
+	if !appCenterWorkloadMatches(target, live, "upgrade", "operation", "station", "org") {
+		t.Fatal("OCI Chart upgrade adding a versioned sidecar container was rejected")
+	}
+	if upgradeImagesAllowed(live, merged) {
+		t.Fatal("strict bounded-repair comparison unexpectedly accepted added container")
+	}
+	unpinnedMerged := merged.DeepCopy()
+	unpinnedMerged.Spec.Template.Spec.Containers[1].Image = "example/app:latest"
+	target.Deployment = unpinnedMerged
+	if appCenterWorkloadMatches(target, live, "upgrade", "operation", "station", "org") {
+		t.Fatal("OCI Chart upgrade accepted an unversioned added container")
+	}
 }
 
 func TestConfigMapAndPVCDriftBoundaries(t *testing.T) {
