@@ -46,7 +46,7 @@ func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operati
 	compatible := workloadCompatible(t, live)
 	if t.OCIChart != nil && action == "upgrade" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
-			ociChartUpgradeImagesAllowed(live, t.Deployment)
+			ociChartUpgradeImagesAllowedWithMigrations(live, t.Deployment, t.OCIChart.ImageMigrations)
 	} else if t.OCIChart != nil && action == "delete" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
 			(sameImages(live, t.Deployment) || ociChartUpgradeImagesAllowed(t.Deployment, live))
@@ -66,7 +66,7 @@ func appCenterSubordinateMatches(t Target, wanted, live *appsv1.Deployment, acti
 	}
 	compatible := sameImages(live, wanted)
 	if t.OCIChart != nil && action == "upgrade" {
-		compatible = ociChartUpgradeImagesAllowed(live, wanted)
+		compatible = ociChartUpgradeImagesAllowedWithMigrations(live, wanted, t.OCIChart.ImageMigrations)
 	} else if t.OCIChart != nil && action == "delete" {
 		compatible = sameImages(live, wanted) || ociChartUpgradeImagesAllowed(wanted, live)
 	}
@@ -82,7 +82,7 @@ func appCenterSubordinateMatches(t Target, wanted, live *appsv1.Deployment, acti
 // Compare actual container versions rather than a potentially stale installation
 // or Helm version. Unknown image migrations require an explicit migration path.
 func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
-	return compareUpgradeContainerPairs(live, target, false)
+	return compareUpgradeContainerPairs(live, target, false, nil)
 }
 
 // ociChartUpgradeImagesAllowed permits an OCI Chart upgrade to add new pinned
@@ -90,10 +90,17 @@ func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
 // the primary pod) while still requiring every existing container to remain
 // present in its group and upgrade monotonically without downgrades.
 func ociChartUpgradeImagesAllowed(live, target *appsv1.Deployment) bool {
-	return compareUpgradeContainerPairs(live, target, true)
+	return compareUpgradeContainerPairs(live, target, true, nil)
 }
 
-func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bool) bool {
+// ociChartUpgradeImagesAllowedWithMigrations additionally lets a container
+// change image family when the fixed package declares exactly that change for
+// this Deployment and container (see image_migrations.go).
+func ociChartUpgradeImagesAllowedWithMigrations(live, target *appsv1.Deployment, migrations []ImageMigration) bool {
+	return compareUpgradeContainerPairs(live, target, true, migrations)
+}
+
+func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bool, migrations []ImageMigration) bool {
 	for _, pair := range [][2][]corev1.Container{
 		{live.Spec.Template.Spec.Containers, target.Spec.Template.Spec.Containers},
 		{live.Spec.Template.Spec.InitContainers, target.Spec.Template.Spec.InitContainers},
@@ -123,7 +130,15 @@ func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bo
 			}
 			family, current, ok := stableImageVersion(c.Image)
 			nextFamily, next, nextOK := stableImageVersion(image)
-			if !ok || !nextOK || family != nextFamily {
+			if !ok || !nextOK {
+				return false
+			}
+			if family != nextFamily {
+				// Only an approved, declared migration of this exact container
+				// may change family; versions across families are not compared.
+				if m := findImageMigration(migrations, target.Name, c.Name); m != nil && m.From == family && m.To == nextFamily {
+					continue
+				}
 				return false
 			}
 			for i := range current {

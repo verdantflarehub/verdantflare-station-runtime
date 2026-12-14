@@ -36,6 +36,9 @@ type OCIChartMeta struct {
 	Description    string
 	Values         map[string]any
 	Package        []byte
+	// ImageMigrations are approved image family changes declared by the
+	// fixed package (Chart annotation verdantflare.com/image-migrations).
+	ImageMigrations []ImageMigration
 }
 
 type OCIChartSource struct {
@@ -553,6 +556,10 @@ func parseChartArchive(rawTGZ []byte, appID, releaseDigest, packageDigest string
 	if strings.TrimSpace(name) != appID || strings.TrimSpace(ver) == "" {
 		return nil, errors.New("chart identity mismatch")
 	}
+	migrations, err := chartImageMigrations(chartMeta)
+	if err != nil {
+		return nil, err
+	}
 	var values map[string]any
 	if len(valuesYAML) > 0 {
 		_ = yaml.Unmarshal(valuesYAML, &values)
@@ -561,15 +568,16 @@ func parseChartArchive(rawTGZ []byte, appID, releaseDigest, packageDigest string
 		values = map[string]any{}
 	}
 	return &OCIChartMeta{
-		OCIRef:         "oci://registry.verdantflare.ai/charts/" + appID,
-		ChartName:      strings.TrimSpace(name),
-		ChartVersion:   strings.TrimSpace(ver),
-		AppVersion:     strings.TrimSpace(appVer),
-		ManifestDigest: releaseDigest,
-		PackageDigest:  packageDigest,
-		Description:    strings.TrimSpace(desc),
-		Values:         values,
-		Package:        append([]byte(nil), rawTGZ...),
+		OCIRef:          "oci://registry.verdantflare.ai/charts/" + appID,
+		ChartName:       strings.TrimSpace(name),
+		ChartVersion:    strings.TrimSpace(ver),
+		AppVersion:      strings.TrimSpace(appVer),
+		ManifestDigest:  releaseDigest,
+		PackageDigest:   packageDigest,
+		Description:     strings.TrimSpace(desc),
+		Values:          values,
+		Package:         append([]byte(nil), rawTGZ...),
+		ImageMigrations: migrations,
 	}, nil
 }
 
