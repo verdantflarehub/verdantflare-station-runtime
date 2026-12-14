@@ -316,3 +316,80 @@ func TestKubernetesBackendSingleWorkloadScaleStatusAndReclaim(t *testing.T) {
 		t.Fatalf("video-engine-fasth3 replicas after unfiltered reclaim = %d, want 0", got)
 	}
 }
+
+func TestCreateJobClampsTTLSecondsAfterFinishedMatrix(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	b := &KubernetesBackend{Client: client}
+	s := AppScope{AppID: "photocraft", Namespace: "verdantflare-app", InstallationID: "install-ttl"}
+
+	cases := []struct {
+		name        string
+		rawTemplate string
+		wantTTL     int32
+	}{
+		{
+			name:        "omitted_defaults_to_300",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","params":{}}`,
+			wantTTL:     300,
+		},
+		{
+			name:        "zero_defaults_to_300",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","ttlSecondsAfterFinished":0,"params":{}}`,
+			wantTTL:     300,
+		},
+		{
+			name:        "one_clamped_to_60",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","ttlSecondsAfterFinished":1,"params":{}}`,
+			wantTTL:     60,
+		},
+		{
+			name:        "fifty_nine_clamped_to_60",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","ttlSecondsAfterFinished":59,"params":{}}`,
+			wantTTL:     60,
+		},
+		{
+			name:        "sixty_kept_60",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","ttlSecondsAfterFinished":60,"params":{}}`,
+			wantTTL:     60,
+		},
+		{
+			name:        "three_hundred_kept_300",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","ttlSecondsAfterFinished":300,"params":{}}`,
+			wantTTL:     300,
+		},
+		{
+			name:        "thirty_six_hundred_kept_3600",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","ttlSecondsAfterFinished":3600,"params":{}}`,
+			wantTTL:     3600,
+		},
+		{
+			name:        "thirty_six_hundred_one_clamped_to_3600",
+			rawTemplate: `{"name":"retouch","image":"registry.example.com/worker:1.0.0","ttlSecondsAfterFinished":3601,"params":{}}`,
+			wantTTL:     3600,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl, err := ParseJobTemplate([]byte(tc.rawTemplate))
+			if err != nil {
+				t.Fatalf("ParseJobTemplate failed: %v", err)
+			}
+			jobName := "job-" + strings.ReplaceAll(tc.name, "_", "-")
+			if _, err := b.CreateJob(ctx, s, jobName, tmpl, nil); err != nil {
+				t.Fatalf("CreateJob(%s) failed: %v", jobName, err)
+			}
+			created, err := client.BatchV1().Jobs(s.Namespace).Get(ctx, jobName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Get Job(%s) failed: %v", jobName, err)
+			}
+			if created.Spec.TTLSecondsAfterFinished == nil {
+				t.Fatalf("Job(%s) Spec.TTLSecondsAfterFinished is nil, want %d", jobName, tc.wantTTL)
+			}
+			if got := *created.Spec.TTLSecondsAfterFinished; got != tc.wantTTL {
+				t.Fatalf("Job(%s) Spec.TTLSecondsAfterFinished = %d, want %d", jobName, got, tc.wantTTL)
+			}
+		})
+	}
+}

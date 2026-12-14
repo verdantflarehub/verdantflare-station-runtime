@@ -30,6 +30,9 @@ func ParseJobTemplate(raw []byte) (JobTemplate, error) {
 	if strings.TrimSpace(m.Name) == "" || strings.TrimSpace(m.Image) == "" {
 		return JobTemplate{}, errors.New("job template requires name and image")
 	}
+	if m.TTLSecondsAfterFinished < 0 {
+		return JobTemplate{}, errors.New("job template ttlSecondsAfterFinished must be non-negative")
+	}
 	if m.MaxConcurrency <= 0 {
 		m.MaxConcurrency = 1
 	}

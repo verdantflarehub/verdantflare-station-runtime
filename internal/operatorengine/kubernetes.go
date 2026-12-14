@@ -524,10 +524,7 @@ func (b *KubernetesBackend) CreateJob(ctx context.Context, s AppScope, name stri
 	if deadline <= 0 {
 		deadline = 600
 	}
-	ttl := m.TTLSecondsAfterFinished
-	if ttl <= 0 {
-		ttl = 300
-	}
+	ttl := clampJobTTLSeconds(m.TTLSecondsAfterFinished)
 	j.Spec.ActiveDeadlineSeconds = &deadline
 	j.Spec.TTLSecondsAfterFinished = &ttl
 	created, err := b.Client.BatchV1().Jobs(s.Namespace).Create(ctx, j, metav1.CreateOptions{})
@@ -556,4 +553,23 @@ func (b *KubernetesBackend) DeleteJob(ctx context.Context, s AppScope, name stri
 	}
 	policy := metav1.DeletePropagationForeground
 	return b.Client.BatchV1().Jobs(s.Namespace).Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &policy, Preconditions: &metav1.Preconditions{UID: &j.UID}})
+}
+
+const (
+	DefaultJobTTLSecondsAfterFinished int32 = 300
+	MinJobTTLSecondsAfterFinished     int32 = 60
+	MaxJobTTLSecondsAfterFinished     int32 = 3600
+)
+
+func clampJobTTLSeconds(ttl int32) int32 {
+	if ttl <= 0 {
+		return DefaultJobTTLSecondsAfterFinished
+	}
+	if ttl < MinJobTTLSecondsAfterFinished {
+		return MinJobTTLSecondsAfterFinished
+	}
+	if ttl > MaxJobTTLSecondsAfterFinished {
+		return MaxJobTTLSecondsAfterFinished
+	}
+	return ttl
 }
