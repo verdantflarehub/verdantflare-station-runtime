@@ -101,3 +101,23 @@ func TestWarmPinsLeasedGPUBeforeScaling(t *testing.T) {
 		t.Fatalf("a failed pin must not scale an unpinned pod: code=%d scale=%d", w.Code, failing.scaleCalls)
 	}
 }
+
+func TestPinRegistrationScopedToWorkload(t *testing.T) {
+	b := KubernetesBackend{PinLeasedGPUApps: ParseAppSet("world-stage-ue5,video-engine-cluster/video-frame-interpolation")}
+	for _, tc := range []struct {
+		app   string
+		names []string
+		want  bool
+	}{
+		{"world-stage-ue5", []string{"world", "other"}, true},
+		{"video-engine-cluster", []string{"video-frame-interpolation"}, true},
+		{"video-engine-cluster", []string{"other"}, false},
+		{"video-engine-cluster", []string{"video-frame-interpolation", "other"}, false},
+		{"video-engine-cluster", nil, false},
+		{"other", []string{"video-frame-interpolation"}, false},
+	} {
+		if b.pinEnabled(AppScope{AppID: tc.app, InferenceDeployments: tc.names}) != tc.want {
+			t.Errorf("unexpected registration for %s %v", tc.app, tc.names)
+		}
+	}
+}

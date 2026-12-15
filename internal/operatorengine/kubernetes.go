@@ -40,7 +40,7 @@ type KubernetesBackend struct {
 	PinLeasedGPUApps map[string]bool
 }
 
-// ParseAppSet parses a comma-separated list of app IDs.
+// ParseAppSet accepts comma-separated app IDs and appID/deployment entries.
 func ParseAppSet(raw string) map[string]bool {
 	out := map[string]bool{}
 	for _, id := range strings.Split(raw, ",") {
@@ -51,11 +51,18 @@ func ParseAppSet(raw string) map[string]bool {
 	return out
 }
 
+// A workload-only registration must never pin siblings during an app-wide warm.
+func (b *KubernetesBackend) pinEnabled(s AppScope) bool {
+	names := deploymentNames(s)
+	return b.PinLeasedGPUApps[s.AppID] ||
+		(len(names) == 1 && b.PinLeasedGPUApps[s.AppID+"/"+names[0]])
+}
+
 // PinInferenceGPU writes the leased card into the GPU containers of an
 // opted-in app before warm scales it up. It only touches single-card leases
 // and is a no-op when the template already targets that card.
 func (b *KubernetesBackend) PinInferenceGPU(ctx context.Context, s AppScope, leaseID string) error {
-	if !b.PinLeasedGPUApps[s.AppID] || b.Scheduler == nil {
+	if !b.pinEnabled(s) || b.Scheduler == nil {
 		return nil
 	}
 	d, err := b.Scheduler.GetLease(ctx, scheduler.CallerIdentity{AppID: s.AppID, Kind: scheduler.CallerConsumer}, leaseID)
