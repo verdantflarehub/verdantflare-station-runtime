@@ -22,6 +22,12 @@ type CardLocker interface {
 	InCardLock(ctx context.Context, fn func(ctx context.Context, ct *scheduler.CardTx) error) error
 }
 
+// CardIdleReleaser finishes a lease the node cannot attribute to a container by proving the whole
+// card is idle (scheduler admin card_idle release). Optional.
+type CardIdleReleaser interface {
+	ReleaseCardIdle(ctx context.Context, leaseID string) error
+}
+
 // PodKiller deletes a workload pod by UID; a missing pod is not an error.
 type PodKiller interface {
 	DeletePodByUID(ctx context.Context, podUID string) error
@@ -47,6 +53,7 @@ type Service struct {
 	Pool        *pgxpool.Pool
 	StationID   string
 	Pods        PodKiller
+	Idle        CardIdleReleaser
 	Peaks       PeakSource
 	Logger      *slog.Logger
 	Now         func() time.Time
@@ -857,7 +864,17 @@ func (s *Service) TerminateLease(ctx context.Context, caller scheduler.CallerIde
 	if err != nil || cancelled {
 		return err
 	}
-	return s.terminateLease(ctx, leaseID)
+	if err := s.terminateLease(ctx, leaseID); err != nil {
+		return err
+	}
+	// A lease bound to a container the node never observed cannot settle by container_exited;
+	// once its pod is gone, an idle card lets the scheduler finish it (best effort, logged).
+	if s.Idle != nil {
+		if err := s.Idle.ReleaseCardIdle(ctx, leaseID); err != nil {
+			s.log().Info("leasemgmt_card_idle_release_skipped", "lease_id", leaseID, "err", err.Error())
+		}
+	}
+	return nil
 }
 
 func containsString(list []string, v string) bool {

@@ -29,6 +29,7 @@ func newLeaseManagement(gpuSvc *scheduler.Service, kube kubernetes.Interface, lo
 	svc := &leasemgmt.Service{
 		Locker:    gpuSvc,
 		Sealer:    gpuSvc,
+		Idle:      gpuSvc,
 		Pool:      gpuSvc.Pool,
 		StationID: gpuSvc.StationID,
 		Peaks:     leasemgmt.PromPeaks{Prom: telemetry.NewPromClient(strings.TrimSpace(os.Getenv("STATION_PROMETHEUS_URL")), 5*time.Second)},
