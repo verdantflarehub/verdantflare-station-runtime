@@ -3606,6 +3606,58 @@ func TestUnboundLeaseFiveGateConvergenceAndBindDeadlineDB(t *testing.T) {
 	verifyAllCardHashChains(t, ctx, fix.pool, fix.stationID)
 }
 
+// A D-state verdict charges the lease's peak budget to its card as quarantined VRAM. Once the
+// node later proves the processes gone, that charge must come back; otherwise the card's
+// admissible ceiling stays lowered forever (5090 dev, 2026-12-16: 2 x 18432 MiB stuck).
+func TestQuarantineIsReturnedWhenTheNodeLaterProvesTheCardFree(t *testing.T) {
+	fix := setupSchedulerDB(t)
+	ctx := context.Background()
+	caller := CallerIdentity{AppID: "app-image", Kind: CallerConsumer}
+	lease, err := fix.svc.Acquire(ctx, caller, AcquireRequest{IdempotencyKey: "q-acquire", ConsumerKind: "moss-image", AttemptID: "q-attempt", CandidateGPUUUIDs: []string{"GPU-0000"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := uuid.NewString()
+	bound, err := fix.svc.BindTarget(ctx, caller, lease.LeaseID, BindTargetRequest{IdempotencyKey: "q-bind", FencingToken: lease.FencingToken, PodUID: pod, ContainerID: "containerd://" + strings.Repeat("f", 64), BootID: "boot-node-5090-1", ActualGPUUUIDs: []string{"GPU-0000"}})
+	if err != nil || bound.State != "running" {
+		t.Fatalf("bind: %+v %v", bound, err)
+	}
+	cardQ := func() int64 {
+		snap, err := fix.svc.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range snap.Cards {
+			if c.GPUUUID == "GPU-0000" {
+				return c.QuarantinedMiB
+			}
+		}
+		t.Fatal("GPU-0000 missing")
+		return 0
+	}
+	before := cardQ()
+	fix.verifier.defRes = VerifyTerminatedResult{UnkillableDState: true}
+	if _, err := fix.svc.Release(ctx, caller, lease.LeaseID, ReleaseRequest{IdempotencyKey: "q-release-dstate", FencingToken: bound.FencingToken, ExpectedVersion: bound.Version, WorkerSettled: true}); !errors.Is(err, ErrReclaimQuarantined) {
+		t.Fatalf("D-state release: %v", err)
+	}
+	charged := cardQ() - before
+	if charged <= 0 {
+		t.Fatalf("D-state verdict must charge quarantine, got %d", charged)
+	}
+	// The worker finally exits: the node proves the container gone and the card free.
+	fix.verifier.defRes = VerifyTerminatedResult{Verified: true, ContainerExited: true, TombstoneFound: true, MeasuredFreeVRAMMiB: 32110}
+	if err := fix.svc.ReconcileRestart(ctx, RestartObservation{NodeUID: fix.nodeUID, LivePodUIDs: map[string]bool{}, RunNonce: "q-reconcile"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fix.svc.GetLease(ctx, caller, lease.LeaseID)
+	if err != nil || (got.State != "released" && got.State != "expired") {
+		t.Fatalf("lease must settle once verified: %+v %v", got, err)
+	}
+	if after := cardQ(); after != before {
+		t.Fatalf("quarantine must be returned once the card is proven free: before=%d after=%d (charged %d)", before, after, charged)
+	}
+}
+
 // A release carrying a stale version or fence must fail with a conflict before the node is
 // asked to verify: a failed verification moves the lease, so a stale request must not reach it.
 func TestReleaseStaleVersionRejectedBeforeNodeVerification(t *testing.T) {

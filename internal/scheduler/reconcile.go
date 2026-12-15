@@ -2844,6 +2844,11 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 		}
 		cacheMap["released_at"] = nowISO
 	}
+	// A verified release returns the VRAM this lease had quarantined to its cards.
+	returnQuarantine := leaseQuarantinedMiB(cacheMap)
+	if returnQuarantine > 0 {
+		cacheMap[quarantineCacheKey] = 0
+	}
 	newCacheRaw, _ := json.Marshal(cacheMap)
 	proofRaw, _ := json.Marshal(proof)
 
@@ -2878,6 +2883,15 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 	}
 	now := s.now()
 	for _, c := range eventCards {
+		if returnQuarantine > 0 {
+			c.QuarantinedMiB = max(c.QuarantinedMiB-returnQuarantine, 0)
+			if _, err := tx.Exec(ctx, `
+				UPDATE station.gpu_physical_cards SET quarantined_mib = $4, updated_at = now()
+				 WHERE station_id = $1 AND node_uid = $2 AND gpu_uuid = $3
+			`, s.StationID, c.NodeUID, c.GPUUUID, c.QuarantinedMiB); err != nil {
+				return LeaseDecision{}, err
+			}
+		}
 		cleanedAttr := filterOutHolderProcesses(c.AttributedProcesses, effPodUID, effContainerID)
 		attrRaw, _ := json.Marshal(cleanedAttr)
 		if freeMiB, ok := verifiedFreeByGPU[c.GPUUUID]; ok {
@@ -2934,6 +2948,26 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 	return dec, nil
 }
 
+// quarantineCacheKey records, on the lease's response_cache, how many MiB per card this lease
+// added to its cards' quarantined_mib, so the amount is returned once the node proves the
+// lease's processes gone (the D-state verdict is not permanent once the card is verified free).
+const quarantineCacheKey = "quarantined_mib_per_card"
+
+func leaseQuarantinedMiB(cache map[string]any) int64 {
+	switch v := cache[quarantineCacheKey].(type) {
+	case float64:
+		return max(int64(v), 0)
+	case int64:
+		return max(v, 0)
+	case int:
+		return max(int64(v), 0)
+	case json.Number:
+		n, _ := v.Int64()
+		return max(n, 0)
+	}
+	return 0
+}
+
 func (s *Service) markLeaseNodeUnknownOrQuarantined(
 	ctx context.Context,
 	leaseID, nodeUID string,
@@ -2956,13 +2990,15 @@ func (s *Service) markLeaseNodeUnknownOrQuarantined(
 	if _, err := tx.Exec(ctx, `
 		UPDATE station.gpu_resource_leases
 		   SET state = $3, blocking_reason = $4, version = version + 1, updated_at = now(),
-		       response_cache = CASE
+		       response_cache = (CASE
 		           WHEN $4 IN ('worker_still_holding_vram', 'epoch_seal_proof_missing_or_invalid', 'warm_settle_proof_missing_or_invalid')
 		           THEN jsonb_build_object('release_requested_at', $5::text) || response_cache || '{"release_requested":true}'::jsonb
 		           ELSE response_cache
-		       END
+		       END) || CASE WHEN $6::bigint > 0
+		           THEN jsonb_build_object('quarantined_mib_per_card', COALESCE((response_cache->>'quarantined_mib_per_card')::bigint, 0) + $6::bigint)
+		           ELSE '{}'::jsonb END
 		 WHERE station_id = $1 AND lease_id = $2
-	`, s.StationID, leaseID, toState, strings.ToLower(reason), nowISO); err != nil {
+	`, s.StationID, leaseID, toState, strings.ToLower(reason), nowISO, quarantineMiB); err != nil {
 		return err
 	}
 	corrUUID := uuid.Must(uuid.NewV7()).String()
@@ -4041,6 +4077,9 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 				bumpFence:        true,
 				revokeAcked:      revokeAcked,
 				verifiedFreeByID: verifiedFree,
+				// The node just proved the lease's processes gone: return the VRAM this lease
+				// had quarantined (an earlier D-state verdict) to its cards.
+				quarantineDeltaMiB: -leaseQuarantinedMiB(l.ResponseCache),
 			})
 		default:
 			outcomes = append(outcomes, leaseOutcome{
@@ -4114,6 +4153,11 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			}
 		}
 
+		// Same rule the card loop below applies: a lease already quarantined is not charged again.
+		effQuarantineDelta := out.quarantineDeltaMiB
+		if effQuarantineDelta > 0 && out.lease.State == "quarantined" {
+			effQuarantineDelta = 0
+		}
 		cmdTag, err := tx.Exec(ctx, `
 			UPDATE station.gpu_resource_leases
 			   SET state = $3,
@@ -4121,7 +4165,10 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			       revoke_acknowledged = CASE WHEN $5 THEN true ELSE revoke_acknowledged END,
 			       expires_at = $9,
 			       reclaim_proof = CASE WHEN $10 THEN $11::jsonb ELSE reclaim_proof END,
-			       response_cache = CASE WHEN $3 = 'released' THEN jsonb_build_object('released_at', $12::text) || response_cache ELSE response_cache END,
+			       response_cache = (CASE WHEN $3 = 'released' THEN jsonb_build_object('released_at', $12::text) || response_cache ELSE response_cache END)
+			           || CASE WHEN $13::bigint <> 0
+			               THEN jsonb_build_object('quarantined_mib_per_card', GREATEST(COALESCE((response_cache->>'quarantined_mib_per_card')::bigint, 0) + $13::bigint, 0))
+			               ELSE '{}'::jsonb END,
 			       version = version + 1,
 			       updated_at = now()
 			 WHERE station_id = $1
@@ -4129,7 +4176,7 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 			   AND version = $6
 			   AND state = $7
 			   AND fencing_token = $8
-		`, s.StationID, out.lease.LeaseID, out.targetState, strings.ToLower(out.reason), out.revokeAcked, out.lease.Version, out.lease.State, out.lease.FencingToken, nextExpires, hasProofUpdate, string(updatedProofRaw), now.UTC().Format(time.RFC3339Nano))
+		`, s.StationID, out.lease.LeaseID, out.targetState, strings.ToLower(out.reason), out.revokeAcked, out.lease.Version, out.lease.State, out.lease.FencingToken, nextExpires, hasProofUpdate, string(updatedProofRaw), now.UTC().Format(time.RFC3339Nano), effQuarantineDelta)
 		if err != nil {
 			return err
 		}
@@ -4152,10 +4199,8 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 					unknownCardInRound[cards[i].NodeUID+"|"+cards[i].GPUUUID] = true
 				}
 				if out.quarantineDeltaMiB < 0 || out.lease.State != "quarantined" {
-					if cards[i].QuarantinedMiB+out.quarantineDeltaMiB < 0 {
-						return fmt.Errorf("quarantine balance underflow for lease %s", out.lease.LeaseID)
-					}
-					cards[i].QuarantinedMiB += out.quarantineDeltaMiB
+					// Never below zero: a card can carry quarantine recorded before per-lease tracking.
+					cards[i].QuarantinedMiB = max(cards[i].QuarantinedMiB+out.quarantineDeltaMiB, 0)
 				}
 				cleanedAttr := cards[i].AttributedProcesses
 				if out.targetState == "expired" || out.targetState == "released" {
