@@ -3606,6 +3606,44 @@ func TestUnboundLeaseFiveGateConvergenceAndBindDeadlineDB(t *testing.T) {
 	verifyAllCardHashChains(t, ctx, fix.pool, fix.stationID)
 }
 
+// A release carrying a stale version or fence must fail with a conflict before the node is
+// asked to verify: a failed verification moves the lease, so a stale request must not reach it.
+func TestReleaseStaleVersionRejectedBeforeNodeVerification(t *testing.T) {
+	fix := setupSchedulerDB(t)
+	ctx := context.Background()
+	caller := CallerIdentity{AppID: "app-image", Kind: CallerConsumer}
+	lease, err := fix.svc.Acquire(ctx, caller, AcquireRequest{IdempotencyKey: "stale-acquire", ConsumerKind: "moss-image", AttemptID: "stale-attempt", CandidateGPUUUIDs: []string{"GPU-0000"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := fix.svc.BindTarget(ctx, caller, lease.LeaseID, BindTargetRequest{IdempotencyKey: "stale-bind", FencingToken: lease.FencingToken, PodUID: uuid.NewString(), ContainerID: "containerd://" + strings.Repeat("e", 64), BootID: "boot-node-5090-1", ActualGPUUUIDs: []string{"GPU-0000"}})
+	if err != nil || bound.State != "running" {
+		t.Fatalf("bind: %+v %v", bound, err)
+	}
+	fix.verifier.defRes = VerifyTerminatedResult{}
+	fix.verifier.mu.Lock()
+	before := len(fix.verifier.calls)
+	fix.verifier.mu.Unlock()
+	_, err = fix.svc.Release(ctx, caller, lease.LeaseID, ReleaseRequest{IdempotencyKey: "stale-release-version", FencingToken: bound.FencingToken, ExpectedVersion: bound.Version - 1, WorkerSettled: true})
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale version: want ErrVersionConflict, got %v", err)
+	}
+	_, err = fix.svc.Release(ctx, caller, lease.LeaseID, ReleaseRequest{IdempotencyKey: "stale-release-fence", FencingToken: bound.FencingToken + 1, ExpectedVersion: bound.Version, WorkerSettled: true})
+	if !errors.Is(err, ErrFencingRevoked) {
+		t.Fatalf("stale fence: want ErrFencingRevoked, got %v", err)
+	}
+	fix.verifier.mu.Lock()
+	after := len(fix.verifier.calls)
+	fix.verifier.mu.Unlock()
+	if after != before {
+		t.Fatalf("node verifier called %d times for stale releases", after-before)
+	}
+	got, err := fix.svc.GetLease(ctx, caller, lease.LeaseID)
+	if err != nil || got.State != "running" || got.Version != bound.Version {
+		t.Fatalf("lease moved by stale release: %+v %v", got, err)
+	}
+}
+
 func TestExplicitReleaseDrainsResidentWorker(t *testing.T) {
 	fix := setupSchedulerDB(t)
 	ctx := context.Background()

@@ -2637,6 +2637,15 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 	if state == "released" || state == "expired" {
 		return s.GetLease(ctx, caller, leaseID)
 	}
+	// Reject a stale version or fence before asking the node to verify: verification failures
+	// move the lease (reclaiming / quarantined), so a stale request must not reach them.
+	// The same checks run again under the row lock below.
+	if req.ExpectedVersion > 0 && req.ExpectedVersion != curVer {
+		return LeaseDecision{}, ErrVersionConflict
+	}
+	if req.FencingToken > 0 && req.FencingToken != curFence && state != "queued" && state != "draining" {
+		return LeaseDecision{}, ErrFencingRevoked
+	}
 
 	wasGranted := len(gpuUUIDs) > 0 && state != "queued" && state != "draining"
 	isUnstartedAbort := strings.TrimSpace(req.ReclaimMode) == "abort_unstarted" &&
