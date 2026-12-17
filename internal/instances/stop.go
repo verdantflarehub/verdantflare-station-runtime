@@ -211,6 +211,12 @@ func (s *Service) Stop(ctx context.Context, in StopRequest) (StopProgress, error
 			return out, err
 		}
 		if gone {
+			gone, err = gpuReleased(ctx, tx, in.StationID, state.Execution.Worker.PodUID)
+			if err != nil {
+				return out, err
+			}
+		}
+		if gone {
 			out.Status, out.Phase = "succeeded", "stopped"
 		}
 	} else {

@@ -91,10 +91,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isWorkspaces := r.URL.Path == "/internal/v1/instances/workspaces" && r.Method == "GET"
 	isReleaseWorkspace := r.URL.Path == "/internal/v1/instances/workspaces/release" && r.Method == "POST"
 	isStart := r.URL.Path == "/internal/v1/instances/start" && r.Method == "POST"
+	isReconcile := r.URL.Path == "/internal/v1/instances/reconcile" && r.Method == "POST"
 	isAccess := r.URL.Path == "/internal/v1/instances/access" && r.Method == "POST"
 	isStop := r.URL.Path == "/internal/v1/instances/stop" && r.Method == "POST"
 	isDestroy := r.URL.Path == "/internal/v1/instances/destroy" && r.Method == "POST"
-	if !isProfiles && !isWorkspaces && !isReleaseWorkspace && !isStart && !isAccess && !isStop && !isDestroy && (r.URL.Path != "/internal/v1/instances/create" || r.Method != "POST") {
+	if !isProfiles && !isWorkspaces && !isReleaseWorkspace && !isStart && !isReconcile && !isAccess && !isStop && !isDestroy && (r.URL.Path != "/internal/v1/instances/create" || r.Method != "POST") {
 		writeJSON(w, 404, map[string]string{"code": "NOT_FOUND"})
 		return
 	}
@@ -161,7 +162,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isStart {
 		target = &start
 	}
-	if isAccess {
+	if isAccess || isReconcile {
 		target = &access
 	}
 	if isStop {
@@ -198,6 +199,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out, err = h.Service.Destroy(ctx, destroy)
 	} else if isStop {
 		out, err = h.Service.Stop(ctx, stop)
+	} else if isReconcile {
+		out, err = h.Service.Reconcile(ctx, access)
 	} else if isAccess {
 		out, err = h.Service.Access(ctx, access)
 	} else if isStart {

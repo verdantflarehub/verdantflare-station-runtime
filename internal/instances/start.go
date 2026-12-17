@@ -46,6 +46,9 @@ func (r StartRequest) valid(p HelperProfile) bool {
 }
 
 type startState struct {
+	NodeUID        string               `json:"node_uid,omitempty"`
+	BootID         string               `json:"boot_id,omitempty"`
+	ExitedUID      string               `json:"exited_uid,omitempty"`
 	SecretUID      string               `json:"secret_uid"`
 	Worker         WorkerObservation    `json:"worker"`
 	Proof          *RunningProof        `json:"proof,omitempty"`
@@ -317,6 +320,7 @@ func (s *Service) Start(ctx context.Context, in StartRequest) (StartProgress, er
 			return StartProgress{}, &ExecutionError{Code: "WORKER_LOAD_UNVERIFIED"}
 		}
 		if state.Proof != nil {
+			state.NodeUID, state.BootID = s.nodeEpoch(ctx, p.NodeName)
 			out.Status, out.Phase = "succeeded", "running"
 			out.Proof = state.Proof
 		}

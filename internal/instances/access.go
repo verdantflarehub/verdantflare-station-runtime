@@ -57,44 +57,11 @@ func (s *Service) Access(ctx context.Context, in AccessRequest) (WorkerAccess, e
 	if !locked {
 		return out, ErrBusy
 	}
-	var operation, action, status, phase string
-	var raw, stateRaw, profileHash []byte
-	err = tx.QueryRow(ctx, `SELECT operation_id::text,action,status,phase,input,state,profile_hash FROM station.runtime_instance_executions WHERE instance_id=$1 ORDER BY created_at DESC,operation_id DESC LIMIT 1`, in.InstanceID).Scan(&operation, &action, &status, &phase, &raw, &stateRaw, &profileHash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return out, ErrBinding
-	}
+	snapshot, err := s.runningExecution(ctx, tx, in)
 	if err != nil {
 		return out, err
 	}
-	if operation != in.StartOperationID || action != "start" || status != "succeeded" || phase != "running" {
-		return out, ErrConflict
-	}
-	var request StartRequest
-	var state startState
-	if json.Unmarshal(raw, &request) != nil || json.Unmarshal(stateRaw, &state) != nil || request.OperationID != in.StartOperationID ||
-		request.InstanceID != in.InstanceID || request.ProjectID != in.ProjectID || request.OrganizationID != in.OrganizationID || request.StationID != in.StationID ||
-		state.SecretUID == "" || state.Proof == nil || state.Worker.PodUID == "" || state.Worker.ServiceUID == "" {
-		return out, ErrBinding
-	}
-	p, ok := s.pinnedProfile(request.ProfileID, profileHash)
-	if !ok || !bytes.Equal(profileHash, p.Hash[:]) {
-		return out, ErrBinding
-	}
-	b, err := scanBinding(tx.QueryRow(ctx, `SELECT `+bindingColumns+` FROM station.runtime_instance_workspaces WHERE instance_id=$1`, in.InstanceID))
-	if err != nil {
-		return out, err
-	}
-	if b.Retained {
-		return out, ErrBinding
-	}
-	p, ok = s.compatibleProfile(b, request.identity(), p)
-	if !ok {
-		return out, ErrBinding
-	}
-	request, err = effectiveStart(request, state, p)
-	if err != nil {
-		return out, err
-	}
+	request, state, p, b := snapshot.request, snapshot.state, snapshot.profile, snapshot.volume
 	desired, desiredService, err := workerObjects(request.identity(), p, b, request.OperationID, request.source())
 	if err != nil {
 		return out, err
@@ -152,4 +119,54 @@ func (s *Service) Access(ctx context.Context, in AccessRequest) (WorkerAccess, e
 		key = "gui-password"
 	}
 	return WorkerAccess{in.InstanceID, in.StartOperationID, in.Kind, state.Worker, string(secret.Data[key])}, nil
+}
+
+type executionSnapshot struct {
+	request StartRequest
+	state   startState
+	profile HelperProfile
+	volume  VolumeBinding
+}
+
+func (s *Service) runningExecution(ctx context.Context, tx pgx.Tx, in AccessRequest) (executionSnapshot, error) {
+	out := executionSnapshot{}
+	var operation, action, status, phase string
+	var raw, stateRaw, profileHash []byte
+	err := tx.QueryRow(ctx, `SELECT operation_id::text,action,status,phase,input,state,profile_hash FROM station.runtime_instance_executions WHERE instance_id=$1 ORDER BY created_at DESC,operation_id DESC LIMIT 1`, in.InstanceID).Scan(&operation, &action, &status, &phase, &raw, &stateRaw, &profileHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, ErrBinding
+	}
+	if err != nil {
+		return out, err
+	}
+	if operation != in.StartOperationID || action != "start" || status != "succeeded" || phase != "running" {
+		return out, ErrConflict
+	}
+	var request StartRequest
+	var state startState
+	if json.Unmarshal(raw, &request) != nil || json.Unmarshal(stateRaw, &state) != nil || request.OperationID != in.StartOperationID ||
+		request.InstanceID != in.InstanceID || request.ProjectID != in.ProjectID || request.OrganizationID != in.OrganizationID || request.StationID != in.StationID ||
+		state.SecretUID == "" || state.Proof == nil || state.Worker.PodUID == "" || state.Worker.ServiceUID == "" {
+		return out, ErrBinding
+	}
+	p, ok := s.pinnedProfile(request.ProfileID, profileHash)
+	if !ok || !bytes.Equal(profileHash, p.Hash[:]) {
+		return out, ErrBinding
+	}
+	b, err := scanBinding(tx.QueryRow(ctx, `SELECT `+bindingColumns+` FROM station.runtime_instance_workspaces WHERE instance_id=$1`, in.InstanceID))
+	if err != nil {
+		return out, err
+	}
+	if b.Retained {
+		return out, ErrBinding
+	}
+	p, ok = s.compatibleProfile(b, request.identity(), p)
+	if !ok {
+		return out, ErrBinding
+	}
+	request, err = effectiveStart(request, state, p)
+	if err != nil {
+		return out, err
+	}
+	return executionSnapshot{request, state, p, b}, nil
 }
