@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -53,6 +54,30 @@ func TestResidencyPodAbsenceRequiresFreshCompleteNode(t *testing.T) {
 	}
 	if absent, _ := residencyPodAbsent(nil, r, now, time.Minute); absent {
 		t.Fatal("missing node accepted")
+	}
+}
+
+func TestAdminCardIdleModeGuardAndProofUnit(t *testing.T) {
+	consumer := CallerIdentity{AppID: "world-stage-ue5", Kind: CallerConsumer}
+	admin := CallerIdentity{AppID: "station-runtime-leasemgmt", Kind: CallerAdmin}
+	if _, _, err := resolveReclaimMode("card_idle", 0, consumer); !errors.Is(err, ErrForbiddenCaller) {
+		t.Fatalf("expected consumer card_idle rejected with ErrForbiddenCaller, got %v", err)
+	}
+	mode, isCardIdle, err := resolveReclaimMode("card_idle", 0, admin)
+	if err != nil || mode != "card_idle" || !isCardIdle {
+		t.Fatalf("expected admin card_idle allowed, got mode=%q idle=%v err=%v", mode, isCardIdle, err)
+	}
+	if err := checkAdminCardIdleProof(VerifyTerminatedResult{ErrorCode: "UNKNOWN_NODE_STATE"}, nil); !errors.Is(err, ErrNodeStateUnknown) {
+		t.Fatalf("expected UNKNOWN_NODE_STATE -> ErrNodeStateUnknown, got %v", err)
+	}
+	if err := checkAdminCardIdleProof(VerifyTerminatedResult{Verified: false}, nil); !errors.Is(err, ErrWorkerNotSettled) {
+		t.Fatalf("expected unverified card -> ErrWorkerNotSettled, got %v", err)
+	}
+	if err := checkAdminCardIdleProof(VerifyTerminatedResult{Verified: true, UnkillableDState: true}, nil); !errors.Is(err, ErrWorkerNotSettled) {
+		t.Fatalf("expected D-state -> ErrWorkerNotSettled, got %v", err)
+	}
+	if err := checkAdminCardIdleProof(VerifyTerminatedResult{Verified: true}, nil); err != nil {
+		t.Fatalf("expected clean card_idle proof accepted, got %v", err)
 	}
 }
 

@@ -420,6 +420,87 @@ func TestLeaseAdminPatchAndTerminateDB(t *testing.T) {
 	verifyChains(t, fix.pool)
 }
 
+type modeRoutingVerifier struct {
+	mu          sync.Mutex
+	cardIdleOK  bool
+	unknownNode bool
+}
+
+func (v *modeRoutingVerifier) VerifyTerminated(_ context.Context, req scheduler.VerifyTerminatedRequest) (scheduler.VerifyTerminatedResult, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if req.Mode == "card_idle" {
+		if v.unknownNode {
+			return scheduler.VerifyTerminatedResult{ErrorCode: "UNKNOWN_NODE_STATE"}, nil
+		}
+		if !v.cardIdleOK {
+			return scheduler.VerifyTerminatedResult{Verified: false}, nil
+		}
+		return scheduler.VerifyTerminatedResult{Verified: true, MeasuredFreeVRAMMiB: 32000}, nil
+	}
+	return scheduler.VerifyTerminatedResult{ErrorCode: "UNKNOWN_NODE_STATE"}, nil
+}
+
+// Bug 2026-12-15: a lease bound to an unobserved container identity enters reconciling on
+// normal container_exited release; admin TerminateLease settles it via card_idle once the GPU is idle.
+func TestTerminateUnobservedContainerSettlesViaCardIdleDB(t *testing.T) {
+	fix := setupHoldDB(t)
+	ctx := context.Background()
+	mv := &modeRoutingVerifier{cardIdleOK: false}
+	fix.sched.Verifier = mv
+	fix.lm.Idle = fix.sched
+
+	holder := scheduler.CallerIdentity{AppID: "world-stage-ue5", Kind: scheduler.CallerConsumer}
+	admin := scheduler.CallerIdentity{AppID: "station-admin", Kind: scheduler.CallerAdmin}
+
+	leased := fix.acquire(t, "world-stage-ue5", []string{"GPU-0000"}, "")
+	unobservedPod := "99999999-8888-7777-6666-555555555555"
+	bound, err := fix.sched.BindTarget(ctx, holder, leased.LeaseID, scheduler.BindTargetRequest{
+		IdempotencyKey: "bind-unobserved", FencingToken: leased.FencingToken,
+		PodUID: unobservedPod, ContainerID: strings.Repeat("f", 64), BootID: "boot-never-seen",
+		ActualGPUUUIDs: []string{"GPU-0000"},
+	})
+	if err != nil || bound.State != "running" {
+		t.Fatalf("bind unobserved: %+v %v", bound, err)
+	}
+	// Consumer cannot invoke admin card_idle mode.
+	if _, err := fix.sched.Release(ctx, holder, leased.LeaseID, scheduler.ReleaseRequest{
+		IdempotencyKey: "consumer-card-idle", FencingToken: bound.FencingToken, WorkerSettled: true, ReclaimMode: "card_idle",
+	}); !errors.Is(err, scheduler.ErrForbiddenCaller) {
+		t.Fatalf("consumer card_idle must be forbidden, got %v", err)
+	}
+	// Normal consumer release fails with UNKNOWN_NODE_STATE and moves lease into reconciling.
+	if _, err := fix.sched.Release(ctx, holder, leased.LeaseID, scheduler.ReleaseRequest{
+		IdempotencyKey: "consumer-rel", FencingToken: bound.FencingToken, WorkerSettled: true,
+	}); !errors.Is(err, scheduler.ErrNodeStateUnknown) {
+		t.Fatalf("expected ErrNodeStateUnknown, got %v", err)
+	}
+	if st, _ := fix.leaseState(t, leased.LeaseID); st != "reconciling" {
+		t.Fatalf("expected reconciling, got %s", st)
+	}
+	// First terminate while GPU is still busy: pod is deleted & sealed, card_idle fails without erroring out.
+	if err := fix.lm.TerminateLease(ctx, admin, leased.LeaseID, ActionRequest{ActorUserID: "Mengsk", Reason: "unobserved container"}); err != nil {
+		t.Fatalf("terminate while busy: %v", err)
+	}
+	if !fix.pods.has(unobservedPod) {
+		t.Fatalf("expected unobserved pod delete requested: %v", fix.pods.deleted)
+	}
+	if st, _ := fix.leaseState(t, leased.LeaseID); st == "released" {
+		t.Fatalf("busy card must not settle lease yet")
+	}
+	// Once card is idle, ReleaseCardIdle / second TerminateLease settles lease to released and card to ready.
+	mv.mu.Lock()
+	mv.cardIdleOK = true
+	mv.mu.Unlock()
+	if err := fix.sched.ReleaseCardIdle(ctx, leased.LeaseID); err != nil {
+		t.Fatalf("ReleaseCardIdle on clean GPU: %v", err)
+	}
+	if st, _ := fix.leaseState(t, leased.LeaseID); st != "released" {
+		t.Fatalf("expected released after card_idle proof, got %s", st)
+	}
+	verifyChains(t, fix.pool)
+}
+
 func verifyChains(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	rows, err := pool.Query(context.Background(), `

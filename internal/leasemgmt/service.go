@@ -864,6 +864,13 @@ func (s *Service) TerminateLease(ctx context.Context, caller scheduler.CallerIde
 	if err != nil || cancelled {
 		return err
 	}
+	if err := s.terminateAndSettleCardIdle(ctx, leaseID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) terminateAndSettleCardIdle(ctx context.Context, leaseID string) error {
 	if err := s.terminateLease(ctx, leaseID); err != nil {
 		return err
 	}

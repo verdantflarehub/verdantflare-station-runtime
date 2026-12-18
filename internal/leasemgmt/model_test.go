@@ -1,6 +1,7 @@
 package leasemgmt
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -86,5 +87,52 @@ func TestChooseCardSkipsCardsThatCannotFitBudget(t *testing.T) {
 	}
 	if c, err := chooseCard(cards, busy, "", 8192, start, &end); err != nil || c.GPUUUID != "GPU-0" {
 		t.Fatalf("small budget still fits GPU-0: %+v %v", c, err)
+	}
+}
+
+type stubSealer struct {
+	pod string
+	err error
+}
+
+func (s stubSealer) SealLease(context.Context, string) (string, error) { return s.pod, s.err }
+
+type stubIdle struct {
+	called []string
+	err    error
+}
+
+func (s *stubIdle) ReleaseCardIdle(_ context.Context, leaseID string) error {
+	s.called = append(s.called, leaseID)
+	return s.err
+}
+
+func TestTerminateAndSettleCardIdleBestEffort(t *testing.T) {
+	ctx := context.Background()
+	pods := &fakePods{}
+	idle := &stubIdle{}
+	svc := &Service{Sealer: stubSealer{pod: "pod-unobserved-1"}, Pods: pods, Idle: idle}
+	if err := svc.terminateAndSettleCardIdle(ctx, "lease-1"); err != nil {
+		t.Fatalf("expected clean settle: %v", err)
+	}
+	if !pods.has("pod-unobserved-1") || len(idle.called) != 1 || idle.called[0] != "lease-1" {
+		t.Fatalf("expected pod deleted and ReleaseCardIdle called once, pods=%v idle=%v", pods.deleted, idle.called)
+	}
+
+	// Failed card_idle proof (e.g. GPU still busy) must not fail TerminateLease.
+	idleBusy := &stubIdle{err: scheduler.ErrWorkerNotSettled}
+	svcBusy := &Service{Sealer: stubSealer{pod: "pod-unobserved-2"}, Pods: pods, Idle: idleBusy}
+	if err := svcBusy.terminateAndSettleCardIdle(ctx, "lease-2"); err != nil {
+		t.Fatalf("card_idle failure must be best-effort logged only, got %v", err)
+	}
+	if len(idleBusy.called) != 1 || idleBusy.called[0] != "lease-2" {
+		t.Fatalf("expected ReleaseCardIdle attempted once, got %v", idleBusy.called)
+	}
+
+	// Seal failure aborts before calling ReleaseCardIdle.
+	idleSkipped := &stubIdle{}
+	svcSealFail := &Service{Sealer: stubSealer{err: errors.New("seal failed")}, Pods: pods, Idle: idleSkipped}
+	if err := svcSealFail.terminateAndSettleCardIdle(ctx, "lease-3"); err == nil || len(idleSkipped.called) != 0 {
+		t.Fatalf("expected seal failure without ReleaseCardIdle, err=%v idle=%v", err, idleSkipped.called)
 	}
 }

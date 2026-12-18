@@ -2565,6 +2565,35 @@ func (s *Service) Heartbeat(ctx context.Context, caller CallerIdentity, leaseID 
 // ReleaseCardIdle is the administrator recovery release: the node must prove every card of the
 // lease has no GPU process (card_idle). Used by lease management after terminating a lease
 // whose container identity the node cannot verify. A failed proof leaves the lease unchanged.
+func resolveReclaimMode(raw string, gpuEpoch int64, caller CallerIdentity) (string, bool, error) {
+	reclaimMode := strings.TrimSpace(raw)
+	if reclaimMode == "" {
+		if gpuEpoch > 0 {
+			reclaimMode = "epoch_unload"
+		} else {
+			reclaimMode = "container_exited"
+		}
+	}
+	if reclaimMode != "container_exited" && reclaimMode != "epoch_unload" && reclaimMode != "warm_idle_settled" && reclaimMode != "abort_unstarted" && reclaimMode != "card_idle" {
+		return "", false, ErrInvalidRequest
+	}
+	adminCardIdle := reclaimMode == "card_idle"
+	if adminCardIdle && caller.Kind != CallerAdmin {
+		return "", false, ErrForbiddenCaller
+	}
+	return reclaimMode, adminCardIdle, nil
+}
+
+func checkAdminCardIdleProof(vRes VerifyTerminatedResult, vErr error) error {
+	if vErr != nil || vRes.ErrorCode == "UNKNOWN_NODE_STATE" {
+		return ErrNodeStateUnknown
+	}
+	if vRes.UnkillableDState || !vRes.Verified {
+		return ErrWorkerNotSettled
+	}
+	return nil
+}
+
 func (s *Service) ReleaseCardIdle(ctx context.Context, leaseID string) error {
 	var fence, version int64
 	var state string
@@ -2668,23 +2697,9 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 	if effBootID == "" {
 		effBootID = req.BootID
 	}
-	reclaimMode := strings.TrimSpace(req.ReclaimMode)
-	if reclaimMode == "" {
-		if req.GPUEpoch > 0 {
-			reclaimMode = "epoch_unload"
-		} else {
-			reclaimMode = "container_exited"
-		}
-	}
-	if reclaimMode != "container_exited" && reclaimMode != "epoch_unload" && reclaimMode != "warm_idle_settled" && reclaimMode != "abort_unstarted" && reclaimMode != "card_idle" {
-		return LeaseDecision{}, ErrInvalidRequest
-	}
-	// card_idle is the administrator recovery path for a bound lease whose container the node
-	// cannot attribute (for example an identity the node never observed): the node proves the
-	// whole card has no GPU process instead. Consumers never get it.
-	adminCardIdle := reclaimMode == "card_idle"
-	if adminCardIdle && caller.Kind != CallerAdmin {
-		return LeaseDecision{}, ErrForbiddenCaller
+	reclaimMode, adminCardIdle, err := resolveReclaimMode(req.ReclaimMode, req.GPUEpoch, caller)
+	if err != nil {
+		return LeaseDecision{}, err
 	}
 	if reclaimMode == "abort_unstarted" && wasGranted && !isUnstartedAbort {
 		return LeaseDecision{}, ErrWorkerNotSettled
@@ -2758,12 +2773,11 @@ func (s *Service) Release(ctx context.Context, caller CallerIdentity, leaseID st
 				EpochFenceConfirmed:      epochFenceConfirmed,
 				Mode:                     reclaimMode,
 			})
-			if adminCardIdle && (vErr != nil || vRes.ErrorCode == "UNKNOWN_NODE_STATE" || vRes.UnkillableDState || !vRes.Verified) {
-				// Recovery attempt only: never move the lease or the card on a failed card_idle proof.
-				if vErr != nil || vRes.ErrorCode == "UNKNOWN_NODE_STATE" {
-					return LeaseDecision{}, ErrNodeStateUnknown
+			if adminCardIdle {
+				if idleErr := checkAdminCardIdleProof(vRes, vErr); idleErr != nil {
+					// Recovery attempt only: never move the lease or the card on a failed card_idle proof.
+					return LeaseDecision{}, idleErr
 				}
-				return LeaseDecision{}, ErrWorkerNotSettled
 			}
 			if vErr != nil || vRes.ErrorCode == "UNKNOWN_NODE_STATE" {
 				_ = s.markLeaseNodeUnknownOrQuarantined(ctx, leaseID, nodeUID, gpuUUIDs, state, "reconciling", "UNKNOWN_NODE_STATE", 0, req.RunNonce)
