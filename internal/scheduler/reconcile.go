@@ -4059,6 +4059,16 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 
 		switch {
 		case anyUnknown:
+			if !anyDState && !hasVerifiedSeal && !hasMatchedResidency {
+				if proof, free := s.deletedWorldPodIdle(ctx, l, cardsByNode[l.NodeUID]); proof != nil {
+					outcomes = append(outcomes, leaseOutcome{
+						lease: l, targetState: "released", reason: "DELETED_POD_CARD_IDLE",
+						bumpFence: true, revokeAcked: revokeAcked, updatedReclaimProof: proof,
+						verifiedFreeByID: free, quarantineDeltaMiB: -leaseQuarantinedMiB(l.ResponseCache),
+					})
+					continue
+				}
+			}
 			outcomes = append(outcomes, leaseOutcome{
 				lease:       l,
 				targetState: "reconciling",
@@ -4120,6 +4130,20 @@ func (s *Service) ReconcileRestart(ctx context.Context, obs RestartObservation) 
 
 	unknownCardInRound := map[string]bool{}
 	for _, out := range outcomes {
+		if out.reason == "DELETED_POD_CARD_IDLE" {
+			// A newer busy/unhealthy report or agent restart invalidates the unlocked proof.
+			valid := 0
+			for _, c := range cards {
+				if c.NodeUID == out.lease.NodeUID && out.verifiedFreeByID[c.GPUUUID] > 0 &&
+					c.TelemetryBootID == cardsByNode[c.NodeUID][c.GPUUUID].TelemetryBootID &&
+					s.idlePendingCard(c, out.lease.PodUID) {
+					valid++
+				}
+			}
+			if valid != len(out.lease.GPUUUIDs) {
+				continue
+			}
+		}
 		// P1-H6: Lock lease row FOR UPDATE and verify exact CAS against the Step 1 snapshot
 		// so a concurrent Heartbeat/Downgrade/Release/Acquire promotion is NEVER clobbered!
 		var curState, curPod, curCID, curBoot string

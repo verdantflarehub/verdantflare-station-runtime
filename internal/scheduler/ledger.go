@@ -31,6 +31,7 @@ type Service struct {
 	AllowLoopbackCallbacks bool
 	InstanceDir            InstanceDirectory
 	Verifier               NodeVerifier
+	WorldPods              podLister
 	Evictor                ResidencyEvictor
 	StopGate               DesiredStateChecker
 	Hook                   StageHook

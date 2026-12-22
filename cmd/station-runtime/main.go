@@ -354,6 +354,9 @@ func run() int {
 				TokenResolver: tokenResolver,
 			},
 		}
+		if driver.Client != nil {
+			gpuSvc.WorldPods = driver.Client.CoreV1().Pods("verdantflare-app")
+		}
 	}
 	var modelCacheSvc *modelcache.Service
 	var initialCatalogEntries []modelcache.CatalogEntry
