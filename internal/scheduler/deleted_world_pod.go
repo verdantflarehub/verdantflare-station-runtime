@@ -10,6 +10,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// DeletedPodIdleNoiseMiB caps driver residue for automatic World recovery.
+const DeletedPodIdleNoiseMiB = 16
+
 // Bound to the World worker namespace. Never infer deletion from an empty
 // RestartObservation, a missing telemetry attribution, or a failed API call.
 type podLister interface {
@@ -44,15 +47,15 @@ func (s *Service) deletedWorldPodIdle(ctx context.Context, l activeLeaseRow, car
 		}
 		v, err := s.Verifier.VerifyTerminated(ctx, VerifyTerminatedRequest{NodeUID: l.NodeUID, GPUUUID: g, Mode: "card_idle"})
 		// The agent tolerates driver noise for manual releases. Automatic recovery
-		// needs an explicit zero sample, including when the typed field is omitted.
+		// requires explicit measurements and a much tighter limit.
 		raw := v.RawProof
 		ts, _ := raw["sampled_at"].(string)
 		sampled, parseErr := time.Parse(time.RFC3339Nano, ts)
 		if err != nil || !v.Verified || v.ErrorCode != "" || v.UnkillableDState || v.GPUProcessCount != 0 || v.CgroupWorkerCount != 0 ||
-			len(v.SurvivingPIDs) != 0 || v.MeasuredUsedVRAMMiB != 0 || v.MeasuredFreeVRAMMiB <= 0 ||
+			len(v.SurvivingPIDs) != 0 || !idleVRAM(v.MeasuredUsedVRAMMiB) || v.MeasuredFreeVRAMMiB <= 0 ||
 			raw["mode"] != "card_idle" || raw["node_uid"] != l.NodeUID || raw["gpu_uuid"] != g ||
-			raw["agent_boot_id"] != c.TelemetryBootID || !explicitZero(raw["measured_used_vram_mib"]) ||
-			!explicitZero(raw["gpu_process_count"]) || parseErr != nil || !s.freshIdleSample(sampled) {
+			raw["agent_boot_id"] != c.TelemetryBootID || !explicitWithin(raw["measured_used_vram_mib"], DeletedPodIdleNoiseMiB) ||
+			!explicitWithin(raw["gpu_process_count"], 0) || parseErr != nil || !s.freshIdleSample(sampled) {
 			return nil, nil
 		}
 		free[g] = v.MeasuredFreeVRAMMiB
@@ -66,9 +69,21 @@ func (s *Service) deletedWorldPodIdle(ctx context.Context, l activeLeaseRow, car
 	return proof, free
 }
 
-func explicitZero(v any) bool {
-	// JSON numbers decode to float64. In-process agents use int and int64.
-	return v == float64(0) || v == int64(0) || v == int(0)
+func idleVRAM(mib int64) bool {
+	return mib >= 0 && mib <= DeletedPodIdleNoiseMiB
+}
+
+func explicitWithin(v any, limit int64) bool {
+	switch n := v.(type) {
+	case float64:
+		return n >= 0 && n <= float64(limit) && n == float64(int64(n))
+	case int64:
+		return n >= 0 && n <= limit
+	case int:
+		return n >= 0 && int64(n) <= limit
+	default:
+		return false
+	}
 }
 
 func (s *Service) freshIdleSample(t time.Time) bool {
@@ -79,7 +94,7 @@ func (s *Service) freshIdleSample(t time.Time) bool {
 func (s *Service) idlePendingCard(c cardLockState, uid string) bool {
 	if c.State != "reconciling" || c.StateReason != "PENDING_LEASE_RECONCILIATION" ||
 		c.TelemetryBootID == "" || c.TelemetrySampledAt == nil || !s.freshIdleSample(*c.TelemetrySampledAt) ||
-		c.MeasuredUsedVRAMMiB != 0 || len(c.AttributedProcesses) != 0 {
+		!idleVRAM(c.MeasuredUsedVRAMMiB) || len(c.AttributedProcesses) != 0 {
 		return false
 	}
 	for _, p := range c.ActiveGPUPods {
