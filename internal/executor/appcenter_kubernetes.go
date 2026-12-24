@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -46,7 +47,8 @@ func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operati
 	compatible := workloadCompatible(t, live)
 	if t.OCIChart != nil && action == "upgrade" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
-			ociChartUpgradeImagesAllowedWithMigrations(live, t.Deployment, t.OCIChart.ImageMigrations)
+			(ociChartUpgradeImagesAllowedWithMigrations(live, t.Deployment, t.OCIChart.ImageMigrations) ||
+				legacyDevPrimaryUpgrade(live, t.Deployment))
 	} else if t.OCIChart != nil && action == "delete" {
 		compatible = live != nil && t.Deployment != nil && live.Namespace == t.Deployment.Namespace && live.Name == t.Deployment.Name &&
 			(sameImages(live, t.Deployment) || ociChartUpgradeImagesAllowed(t.Deployment, live))
@@ -58,6 +60,30 @@ func appCenterWorkloadMatches(t Target, live *appsv1.Deployment, action, operati
 		return live.Annotations[appCenterOperationKey] == operation
 	}
 	return (action == "start" || action == "stop" || action == "restart" || action == "delete" || action == "upgrade") && string(live.UID) == t.ExpectedUID
+}
+
+// Only an existing single-container primary can leave a legacy -dev.<run>
+// build this way. Never relax the shared parser used for targets and deletion.
+func legacyDevPrimaryUpgrade(live, target *appsv1.Deployment) bool {
+	from, to := &live.Spec.Template.Spec, &target.Spec.Template.Spec
+	if len(from.Containers) != 1 || len(to.Containers) != 1 || len(from.InitContainers) != 0 || len(to.InitContainers) != 0 {
+		return false
+	}
+	old, next := from.Containers[0], to.Containers[0]
+	if old.Name == "" || old.Name != next.Name {
+		return false
+	}
+	base, run, found := strings.Cut(old.Image, "-dev.")
+	if !found || run == "" || run[0] == '0' {
+		return false
+	}
+	if _, err := strconv.ParseUint(run, 10, 64); err != nil {
+		return false
+	}
+	family, current, ok := stableImageVersion(base)
+	nextFamily, version, nextOK := stableImageVersion(next.Image)
+	return ok && nextOK && family == nextFamily && strings.HasSuffix(family, ":"+live.Name+"-v") &&
+		slices.Compare(version[:], current[:]) > 0
 }
 
 func appCenterSubordinateMatches(t Target, wanted, live *appsv1.Deployment, action, operation, station, org string) bool {
