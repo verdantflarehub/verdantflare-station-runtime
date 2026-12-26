@@ -48,6 +48,8 @@ type Target struct {
 	ForceUpgrade          bool
 	ForceBasisOperationID string
 	forceOperationID      string
+
+	inspectionUpgradeDigest string
 }
 type registryEntry struct {
 	RetainedFalService   *corev1.Service       `json:"retained_fal_service,omitempty"`

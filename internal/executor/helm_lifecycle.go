@@ -384,7 +384,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 			var target *appsv1.Deployment
 			target, err = renderedChartDeployment(manifest, t.Deployment.Name, t.Deployment.Namespace)
 			if err == nil {
-				present, err = releaseResourcesPresentWithTarget(cfg, current, target)
+				present, err = releaseResourcesForUpgrade(cfg, current, target, func(live runtime.Object) bool {
+					return h3Controller(target, "0.1.21") && h3Original(current, t, station, org, t.OCIChart.PackageDigest, h3Observed(live))
+				})
 			}
 		}
 		if err != nil {
@@ -485,6 +487,9 @@ func releaseResourcesPresent(cfg *action.Configuration, rel *release.Release) (b
 }
 
 func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.Release, target *appsv1.Deployment) (bool, error) {
+	return releaseResourcesForUpgrade(cfg, rel, target, nil)
+}
+func releaseResourcesForUpgrade(cfg *action.Configuration, rel *release.Release, target *appsv1.Deployment, legacy func(runtime.Object) bool) (bool, error) {
 	if rel == nil || rel.Name == "" || rel.Namespace == "" {
 		return false, errors.New("Helm release identity is incomplete")
 	}
@@ -504,8 +509,14 @@ func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.R
 			return false, err
 		}
 		kind := info.Mapping.GroupVersionKind.Kind
+		observedObject := info.Object
 		if target != nil && kind == "Deployment" && info.Name == target.Name && info.Namespace == target.Namespace {
-			expected, err = reconciledDeploymentExpectation(expected, info.Object, target)
+			if legacy != nil && legacy(info.Object) {
+				// Compare the complete original manifest against a copy with just the recorded image restored.
+				observedObject, err = h3RecordedCopy(info.Object)
+			} else {
+				expected, err = reconciledDeploymentExpectation(expected, info.Object, target)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -520,7 +531,7 @@ func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.R
 				allAtChartReplicas = false
 			}
 		}
-		matches, err := releaseResourceMatches(expected, info.Object, rel, kind)
+		matches, err := releaseResourceMatches(expected, observedObject, rel, kind)
 		if err != nil {
 			return false, err
 		}

@@ -177,6 +177,9 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 				continue
 			}
 			candidate := Target{AppID: in.AppId, Version: in.AppVersion, InstallationID: in.InstallationId, ExpectedUID: string(live.UID), Deployment: live.DeepCopy()}
+			if in.Action == "upgrade" && guard.SchemaVersion == 2 {
+				candidate.inspectionUpgradeDigest = guard.TemplateDigest
+			}
 			expected, err := verifier.InstalledOCIBase(ctx, candidate, in.StationId, in.OrganizationId)
 			if err != nil {
 				return nil, err
@@ -222,6 +225,13 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 		return Target{}, errors.New("installation has no fixed OCI template")
 	}
 	copy(t.Hash[:], hash)
+	digest := t.inspectionUpgradeDigest
+	t.inspectionUpgradeDigest = ""
+	legacy := h3Original(rel, t, station, org, digest, t.Deployment)
+	if legacy {
+		t.Deployment = t.Deployment.DeepCopy()
+		t.Deployment.Spec.Template.Spec.Containers[0].Image = h3Image + "0.1.18"
+	}
 	t.OCIChart = &OCIChartMeta{PackageDigest: "sha256:" + t.Deployment.Annotations[hashKey]}
 	if requireDeployedRelease(rel, t.Deployment.Namespace) != nil || !releaseBoundToInstallation(rel, t, station, org) || bound["templateHash"] != t.Deployment.Annotations[hashKey] || releasePackageDigest(rel) != t.OCIChart.PackageDigest || checkChartManifest(t, rel.Manifest, chartValues(t, station, org)) != nil {
 		return Target{}, errors.New("fixed OCI installation binding changed")
@@ -243,6 +253,7 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 		if err := info.Get(); err != nil {
 			return Target{}, err
 		}
+		observedObject := info.Object
 		kind := info.Mapping.GroupVersionKind.Kind
 		if kind == "Service" {
 			a, _ := meta.Accessor(wanted)
@@ -264,6 +275,15 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 				a, _ := meta.Accessor(info.Object)
 				if a == nil || string(a.GetUID()) != t.ExpectedUID {
 					return Target{}, errors.New("installed workload UID changed")
+				}
+				if legacy {
+					if !h3Original(rel, t, station, org, digest, h3Observed(info.Object)) {
+						return Target{}, errors.New("H3 source changed during inspection")
+					}
+					observedObject, err = h3RecordedCopy(info.Object)
+					if err != nil {
+						return Target{}, err
+					}
 				}
 				desired, found, _ := unstructured.NestedInt64(want, "spec", "replicas")
 				if !found || desired < 1 {
@@ -320,7 +340,7 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 			}
 			wanted = &unstructured.Unstructured{Object: want}
 		}
-		matches, err := releaseResourceMatches(wanted, info.Object, rel, kind)
+		matches, err := releaseResourceMatches(wanted, observedObject, rel, kind)
 		if err != nil || !matches {
 			return Target{}, errors.New("fixed OCI installation resources changed")
 		}
