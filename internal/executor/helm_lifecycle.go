@@ -87,7 +87,7 @@ func (h *HelmLifecycle) configuration(namespace string) (*action.Configuration, 
 }
 
 func chartValues(t Target, station, org string) map[string]interface{} {
-	return map[string]interface{}{
+	values := map[string]interface{}{
 		"appId":        t.AppID,
 		"appVersion":   t.Version,
 		"namespace":    t.Deployment.Namespace,
@@ -100,6 +100,8 @@ func chartValues(t Target, station, org string) map[string]interface{} {
 			"packageDigest":  t.OCIChart.PackageDigest,
 		},
 	}
+	applyVideoBridgeSite(t, station, org, values)
+	return values
 }
 
 // Keep only explicit site configuration that the previous release can prove
@@ -360,6 +362,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		}
 	}
 	if actionName == "upgrade" {
+		if err := checkVideoBridgeUpgrade(t.AppID, current.Config, vals); err != nil {
+			return false, err
+		}
 		if err := preserveUpgradeSiteValuesWithRender(current, chart, vals, func(v map[string]interface{}) (string, error) { return renderChart(t, v, operation) }); err != nil {
 			return false, err
 		}
