@@ -189,6 +189,9 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 		return Target{}, errors.New("verified Chart identity changed")
 	}
 	const placeholderID = "00000000-0000-0000-0000-000000000000"
+	// Some Chart schemas reject the nil UUID as an installation ID. Use a
+	// non-nil value for both client-only renders, never for the returned binding.
+	const probeInstallation = "00000000-0000-4000-8000-000000000000"
 	dryVals := map[string]interface{}{
 		"appId":      appID,
 		"appVersion": appVersion,
@@ -196,7 +199,7 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 		"station": map[string]interface{}{
 			"stationId":      placeholderID,
 			"organizationId": placeholderID,
-			"installationId": placeholderID,
+			"installationId": probeInstallation,
 			"templateHash":   hex.EncodeToString(hashBytes),
 			"packageDigest":  meta.PackageDigest,
 		},
@@ -331,7 +334,7 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 
 	// Re-verify through HelmLifecycle's dry-run renderer and post-renderer.
 	probe := cloneTarget(out)
-	probe.InstallationID = placeholderID
+	probe.InstallationID = probeInstallation
 	if _, err := renderChart(probe, chartValues(probe, placeholderID, placeholderID), "dry-run"); err != nil {
 		return Target{}, err
 	}

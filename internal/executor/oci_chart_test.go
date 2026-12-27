@@ -225,6 +225,33 @@ func serveSingleChart(t *testing.T, appID string, rawTGZ []byte) (*httptest.Serv
 	return srv, manDigest, pkgDigest
 }
 
+func TestOCIChartProbeDoesNotBindInstallation(t *testing.T) {
+	raw := buildStandaloneTestChartTGZ(t, "tryon", "0.1.31", "0.1.30", "verdantflare-app", "tryon-mcp-server", "tryon-v0.1.30", 1, map[string]string{
+		"installation.yaml": `{{- if eq .Values.station.installationId "00000000-0000-0000-0000-000000000000" }}{{ fail "nil installation" }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: installation
+data:
+  binding: {{ .Values.station.installationId | quote }}
+`,
+	})
+	srv, manifest, pkg := serveSingleChart(t, "tryon", raw)
+	defer srv.Close()
+	src := OCIChartSource{RegistryURLs: []string{srv.URL}, HTTPClient: srv.Client()}
+	target, ok := src.Resolve(t.Context(), nil, "tryon", "0.1.30", manifest, pkg)
+	if !ok || target.InstallationID != "" {
+		t.Fatal("probe failed or bound an installation")
+	}
+	for range 2 {
+		target.InstallationID = uuid.NewString()
+		out, err := renderChart(target, chartValues(target, uuid.NewString(), uuid.NewString()), "install")
+		if err != nil || !strings.Contains(out, "binding: "+target.InstallationID) || strings.Contains(out, "00000000-0000-4000-8000-000000000000") {
+			t.Fatal("render did not use the requested installation", err)
+		}
+	}
+}
+
 func TestOCIChartSourceResolveWithoutStaticBase(t *testing.T) {
 	controlledBases := map[string]Target{
 		"world@0.1.81": {
