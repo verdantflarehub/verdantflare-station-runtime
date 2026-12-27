@@ -101,6 +101,7 @@ func chartValues(t Target, station, org string) map[string]interface{} {
 		},
 	}
 	applyVideoBridgeSite(t, station, org, values)
+	applyImagePhotoSite(t, station, org, values)
 	return values
 }
 
@@ -362,6 +363,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		}
 	}
 	if actionName == "upgrade" {
+		if err := checkImagePhotoUpgrade(t.AppID, current.Config, vals); err != nil {
+			return false, err
+		}
 		if err := checkVideoBridgeUpgrade(t.AppID, current.Config, vals); err != nil {
 			return false, err
 		}

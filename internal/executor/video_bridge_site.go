@@ -9,7 +9,7 @@ import (
 // A site can opt in a specific verified package for an existing installation.
 // This is not a generic values override. The package owns the Secret references,
 // ports, and NetworkPolicies. Runtime never reads the bridge credentials.
-type videoBridgeSite struct {
+type bridgeSite struct {
 	StationID      string `json:"stationId"`
 	OrganizationID string `json:"organizationId"`
 	Targets        map[string]struct {
@@ -30,18 +30,24 @@ func videoBridgePaths(app string) map[string][]string {
 	return nil
 }
 
+func matchesBridgeSite(t Target, station, org, env string) bool {
+	if station == "" || org == "" || t.InstallationID == "" || t.OCIChart == nil || t.OCIChart.PackageDigest == "" {
+		return false
+	}
+	raw := os.Getenv(env)
+	var site bridgeSite
+	if raw == "" || json.Unmarshal([]byte(raw), &site) != nil || station != site.StationID || org != site.OrganizationID {
+		return false
+	}
+	target, ok := site.Targets[t.AppID]
+	return ok && target.InstallationID == t.InstallationID && target.PackageDigest == t.OCIChart.PackageDigest
+}
+
+const tryonPhotos = "tryonPrivatePhotosEnabled"
+
 func applyVideoBridgeSite(t Target, station, org string, values map[string]any) {
 	paths := videoBridgePaths(t.AppID)
-	if len(paths) == 0 || station == "" || org == "" || t.InstallationID == "" || t.OCIChart == nil || t.OCIChart.PackageDigest == "" {
-		return
-	}
-	raw := os.Getenv("STATION_VIDEO_BRIDGE_TARGETS")
-	var site videoBridgeSite
-	if raw == "" || json.Unmarshal([]byte(raw), &site) != nil || station != site.StationID || org != site.OrganizationID {
-		return
-	}
-	target := site.Targets[t.AppID]
-	if target.InstallationID != t.InstallationID || target.PackageDigest != t.OCIChart.PackageDigest {
+	if len(paths) == 0 || !matchesBridgeSite(t, station, org, "STATION_VIDEO_BRIDGE_TARGETS") {
 		return
 	}
 	for section, keys := range paths {
@@ -63,6 +69,19 @@ func checkVideoBridgeUpgrade(app string, previous, next map[string]any) error {
 				return errors.New("video bridge is active: configure the verified target package before upgrading")
 			}
 		}
+	}
+	return nil
+}
+
+func applyImagePhotoSite(t Target, station, org string, values map[string]any) {
+	if t.AppID == "image-mcp" && matchesBridgeSite(t, station, org, "STATION_IMAGE_TRYON_TARGETS") {
+		values[tryonPhotos] = true
+	}
+}
+
+func checkImagePhotoUpgrade(app string, previous, next map[string]any) error {
+	if app == "image-mcp" && previous[tryonPhotos] == true && next[tryonPhotos] != true {
+		return errors.New("Image private photo access is active: configure the verified target package before upgrading")
 	}
 	return nil
 }
