@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"helm.sh/helm/v3/pkg/chart/loader"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
@@ -46,7 +48,7 @@ type OCIChartSource struct {
 	HTTPClient   *http.Client
 
 	mu    sync.Mutex
-	cache map[string]Target
+	cache map[string]*OCIChartMeta
 }
 
 func NewOCIChartSourceFromEnv() *OCIChartSource {
@@ -66,7 +68,6 @@ func NewOCIChartSourceFromEnv() *OCIChartSource {
 	return &OCIChartSource{
 		RegistryURLs: urls,
 		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
-		cache:        map[string]Target{},
 	}
 }
 
@@ -83,6 +84,16 @@ func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Tar
 	return s.resolve(ctx, baseTargets, appID, appVersion, releaseDigest, templateDigest, false)
 }
 
+// Only package data is reusable. Installation bindings and workloads are
+// derived from the current base on every resolution.
+func cloneChartMeta(meta *OCIChartMeta) *OCIChartMeta {
+	out := *meta
+	out.Package = bytes.Clone(meta.Package)
+	out.Values = runtime.DeepCopyJSON(meta.Values)
+	out.ImageMigrations = slices.Clone(meta.ImageMigrations)
+	return &out
+}
+
 func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Target, appID, appVersion, releaseDigest, templateDigest string, fresh bool) (Target, bool) {
 	if s == nil || !validName(appID) || !versionPattern.MatchString(appVersion) || !appCenterDigest.MatchString(templateDigest) {
 		return Target{}, false
@@ -92,24 +103,26 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 	}
 
 	// Inspection can resolve a package without its release manifest. Execution
-	// must verify the supplied manifest before reusing the resolved target.
+	// must verify the supplied manifest before reusing the package.
 	cacheKey := appID + "@" + appVersion + "@" + releaseDigest + "@" + templateDigest
-	s.mu.Lock()
-	if !fresh && s.cache != nil {
-		if cached, ok := s.cache[cacheKey]; ok {
-			s.mu.Unlock()
-			return cloneTarget(cached), true
+	var meta *OCIChartMeta
+	if !fresh {
+		s.mu.Lock()
+		cached := s.cache[cacheKey]
+		s.mu.Unlock()
+		if cached != nil {
+			meta = cloneChartMeta(cached)
 		}
 	}
-	s.mu.Unlock()
-
-	base, hasBase := findBaseTarget(baseTargets, appID, appVersion)
-
-	meta, err := s.fetchAndVerifyChart(ctx, appID, releaseDigest, templateDigest)
-	if err != nil {
-		return Target{}, false
+	hit := meta != nil
+	if !hit {
+		var err error
+		meta, err = s.fetchAndVerifyChart(ctx, appID, releaseDigest, templateDigest)
+		if err != nil {
+			return Target{}, false
+		}
 	}
-
+	base, hasBase := findBaseTarget(baseTargets, appID, appVersion)
 	hashBytes, err := hex.DecodeString(strings.TrimPrefix(templateDigest, "sha256:"))
 	if err != nil || len(hashBytes) != 32 {
 		return Target{}, false
@@ -149,14 +162,14 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 		}
 	}
 
-	if fresh {
+	if fresh || hit {
 		return out, true
 	}
 	s.mu.Lock()
 	if s.cache == nil {
-		s.cache = map[string]Target{}
+		s.cache = map[string]*OCIChartMeta{}
 	}
-	s.cache[cacheKey] = cloneTarget(out)
+	s.cache[cacheKey] = cloneChartMeta(meta)
 	s.mu.Unlock()
 
 	return out, true

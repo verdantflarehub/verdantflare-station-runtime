@@ -84,7 +84,7 @@ func TestAppCenterRuntimeDatabaseDeleteUsesStoredBindingAfterResourcesDisappear(
 	client := fake.NewSimpleClientset(live, service)
 	cacheKey := app.AppID + "@" + app.Version + "@" + request.Guard.ReleaseDigest + "@" + request.Guard.TemplateDigest
 	fresh := func(targets map[string]Target) *Service {
-		return &Service{Pool: pool, StationID: command.StationId, Targets: targets, Charts: &OCIChartSource{cache: map[string]Target{cacheKey: app}}, Driver: &Kubernetes{Client: client, Charts: deletingChartFixture{client}}}
+		return &Service{Pool: pool, StationID: command.StationId, Targets: targets, Charts: &OCIChartSource{cache: map[string]*OCIChartMeta{cacheKey: app.OCIChart}}, Driver: &Kubernetes{Client: client, Charts: deletingChartFixture{client}}}
 	}
 	ctx := context.Background()
 	first := fresh(map[string]Target{app.AppID + "@" + app.Version: app})

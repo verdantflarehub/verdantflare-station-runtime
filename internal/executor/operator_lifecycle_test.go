@@ -381,8 +381,8 @@ spec:
 func buildMultiDeploymentChartTGZ(t *testing.T, appID, version, namespace, controlName string, subs []subWorkloadSpec) []byte {
 	t.Helper()
 	files := map[string]string{
-		appID + "/Chart.yaml":  fmt.Sprintf("apiVersion: v2\nname: %s\nversion: %s\nappVersion: %s\n", appID, version, version),
-		appID + "/values.yaml": fmt.Sprintf("appId: %s\nappVersion: %q\nnamespace: %s\n", appID, version, namespace),
+		appID + "/Chart.yaml":        fmt.Sprintf("apiVersion: v2\nname: %s\nversion: %s\nappVersion: %s\n", appID, version, version),
+		appID + "/values.yaml":       fmt.Sprintf("appId: %s\nappVersion: %q\nnamespace: %s\n", appID, version, namespace),
 		appID + "/templates/sa.yaml": fmt.Sprintf("apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: %s\n  namespace: %s\nautomountServiceAccountToken: false\n", appID, namespace),
 		appID + "/templates/control.yaml": operatorDeploymentWithReplicas(appID, controlName, "true", namespace, version, 1) +
 			"---\n" + operatorServiceYAML(controlName, namespace),
@@ -586,7 +586,7 @@ func (f *operatorChartFixture) newService(lifecycle ChartLifecycle) (*Service, *
 				Deployment: &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app-world", Namespace: f.namespace}},
 			},
 		},
-		Charts: &OCIChartSource{RegistryURLs: []string{f.srv.URL}, HTTPClient: f.srv.Client(), cache: map[string]Target{}},
+		Charts: &OCIChartSource{RegistryURLs: []string{f.srv.URL}, HTTPClient: f.srv.Client()},
 		Driver: k,
 	}
 	return svc, k

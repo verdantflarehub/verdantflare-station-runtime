@@ -114,7 +114,6 @@ func TestOCIChartSourceResolveAndRender(t *testing.T) {
 	source := &OCIChartSource{
 		RegistryURLs: []string{"http://127.0.0.1:1", srv.URL},
 		HTTPClient:   srv.Client(),
-		cache:        map[string]Target{},
 	}
 
 	inspection, ok := source.Resolve(context.Background(), baseTargets, "comfyui", "0.1.15", "", pkgDigest)
@@ -164,10 +163,10 @@ func buildStandaloneTestChartTGZ(t *testing.T, name, chartVer, appVer, ns, workl
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 	files := map[string]string{
-		name + "/Chart.yaml":  "apiVersion: v2\nname: " + name + "\nversion: " + chartVer + "\nappVersion: " + appVer + "\n",
-		name + "/values.yaml": "namespace: " + ns + "\nworkloadName: " + workloadName + "\nimage:\n  repository: registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app\n  tag: " + imageTag + "\n",
+		name + "/Chart.yaml":                "apiVersion: v2\nname: " + name + "\nversion: " + chartVer + "\nappVersion: " + appVer + "\n",
+		name + "/values.yaml":               "namespace: " + ns + "\nworkloadName: " + workloadName + "\nimage:\n  repository: registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app\n  tag: " + imageTag + "\n",
 		name + "/templates/deployment.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: " + workloadName + "\n  namespace: {{ .Release.Namespace }}\nspec:\n  replicas: " + string(rune('0'+replicas)) + "\n  selector:\n    matchLabels:\n      app: " + workloadName + "\n  template:\n    metadata:\n      labels:\n        app: " + workloadName + "\n    spec:\n      containers:\n        - name: app\n          image: {{ .Values.image.repository }}:{{ .Values.image.tag }}\n      volumes:\n        - name: tls\n          secret:\n            secretName: " + name + "-tls\n",
-		name + "/templates/service.yaml": "apiVersion: v1\nkind: Service\nmetadata:\n  name: " + workloadName + "\n  namespace: {{ .Release.Namespace }}\nspec:\n  selector:\n    app: " + workloadName + "\n  ports:\n    - name: http\n      port: 8443\n",
+		name + "/templates/service.yaml":    "apiVersion: v1\nkind: Service\nmetadata:\n  name: " + workloadName + "\n  namespace: {{ .Release.Namespace }}\nspec:\n  selector:\n    app: " + workloadName + "\n  ports:\n    - name: http\n      port: 8443\n",
 	}
 	for _, templates := range extraTemplates {
 		for filename, content := range templates {
@@ -270,7 +269,7 @@ func TestOCIChartSourceResolveWithoutStaticBase(t *testing.T) {
 	srv, manDigest, pkgDigest := serveSingleChart(t, "world-mcp", rawTGZ)
 	defer srv.Close()
 
-	source := &OCIChartSource{RegistryURLs: []string{srv.URL}, HTTPClient: srv.Client(), cache: map[string]Target{}}
+	source := &OCIChartSource{RegistryURLs: []string{srv.URL}, HTTPClient: srv.Client()}
 	resolved, ok := source.Resolve(context.Background(), controlledBases, "world-mcp", "0.1.0", manDigest, pkgDigest)
 	if !ok {
 		t.Fatal("expected standalone OCI chart without static base to resolve")
@@ -343,7 +342,7 @@ func TestOCIChartSourceResolveWithoutStaticBase(t *testing.T) {
 			badTGZ := buildStandaloneTestChartTGZ(t, "world-mcp", "0.1.0", tc.ver, tc.ns, "world-mcp-server", "world-mcp-v0.1.0", 1, tc.extra)
 			badSrv, badMan, badPkg := serveSingleChart(t, "world-mcp", badTGZ)
 			defer badSrv.Close()
-			badSrc := &OCIChartSource{RegistryURLs: []string{badSrv.URL}, HTTPClient: badSrv.Client(), cache: map[string]Target{}}
+			badSrc := &OCIChartSource{RegistryURLs: []string{badSrv.URL}, HTTPClient: badSrv.Client()}
 			if _, ok := badSrc.Resolve(context.Background(), controlledBases, "world-mcp", "0.1.0", badMan, badPkg); ok {
 				t.Fatalf("expected invalid standalone chart %q to be rejected", tc.name)
 			}
@@ -380,7 +379,7 @@ func TestInspectWithoutStaticBaseAndZeroReplicaInstallCompletes(t *testing.T) {
 				Deployment: &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app-world", Namespace: "verdantflare-app"}},
 			},
 		},
-		Charts: &OCIChartSource{RegistryURLs: []string{srv.URL}, HTTPClient: srv.Client(), cache: map[string]Target{}},
+		Charts: &OCIChartSource{RegistryURLs: []string{srv.URL}, HTTPClient: srv.Client()},
 		Driver: &Kubernetes{Client: client},
 	}
 
@@ -445,5 +444,42 @@ func TestInspectWithoutStaticBaseAndZeroReplicaInstallCompletes(t *testing.T) {
 	res, err := k.stepOCIChart(context.Background(), resolved, "install", "op-1", stationID, orgID)
 	if err != nil || res.Status != "succeeded" || res.Phase != "completed" {
 		t.Fatalf("expected 0-replica OCI install to complete, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestOCIChartSourceCacheUsesCurrentBase(t *testing.T) {
+	raw := buildStandaloneTestChartTGZ(t, "world-mcp", "0.1.0", "0.1.0", "verdantflare-app", "world-mcp-server", "world-mcp-v0.1.0", 1)
+	srv, manifest, pkg := serveSingleChart(t, "world-mcp", raw)
+	defer srv.Close()
+	source := &OCIChartSource{RegistryURLs: []string{srv.URL}, HTTPClient: srv.Client()}
+	resolve := func(bases map[string]Target) Target {
+		t.Helper()
+		target, ok := source.Resolve(context.Background(), bases, "world-mcp", "0.1.0", manifest, pkg)
+		if !ok {
+			t.Fatal("resolve failed")
+		}
+		return target
+	}
+	bases := map[string]Target{"world@0.1.81": {AppID: "world", Deployment: &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "app-world", Namespace: "verdantflare-app"}}}}
+	initial := resolve(bases)
+	srv.Close()
+	initial.OCIChart.Package[0] ^= 1
+	initial.OCIChart.Values["image"].(map[string]any)["tag"] = "changed"
+	for _, id := range []string{"first", "second"} {
+		base := cloneTarget(initial)
+		base.InstallationID = id
+		base.Deployment.Annotations = map[string]string{"owner": id}
+		bases["world-mcp@0.1.0"] = base
+		got := resolve(bases)
+		if !bytes.Equal(got.OCIChart.Package, raw) || extractChartImageTag(got.OCIChart.Values) != "world-mcp-v0.1.0" {
+			t.Fatal("caller mutated cached package")
+		}
+		if got.InstallationID != id || got.Deployment.Annotations["owner"] != id {
+			t.Fatalf("lost current installation %q", id)
+		}
+	}
+	delete(bases, "world-mcp@0.1.0")
+	if got := resolve(bases); got.InstallationID != "" || got.Deployment.Annotations["owner"] != "" {
+		t.Fatal("new installation inherited a prior base")
 	}
 }
