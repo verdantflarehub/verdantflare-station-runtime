@@ -265,6 +265,14 @@ func (s *Service) Start(ctx context.Context, in StartRequest) (StartProgress, er
 		var priorInput, priorState []byte
 		var priorAction, priorStatus, priorPhase string
 		err = tx.QueryRow(ctx, `SELECT action,status,phase,input,state FROM station.runtime_instance_executions WHERE instance_id=$1 AND created_at < (SELECT created_at FROM station.runtime_instance_executions WHERE operation_id=$2) AND action<>'create' ORDER BY created_at DESC,operation_id DESC LIMIT 1`, in.InstanceID, in.OperationID).Scan(&priorAction, &priorStatus, &priorPhase, &priorInput, &priorState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// A first start has no recovery origin. Report the observed exit
+			// without settling the operation or replacing the worker.
+			if err = verifyCurrentTerminal(ctx, s.Client, in, p, binding, state.Worker, false); err != nil {
+				return out, err
+			}
+			return StartProgress{}, &ExecutionError{Code: "WORKER_EXITED"}
+		}
 		if err != nil {
 			return out, err
 		}

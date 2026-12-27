@@ -194,6 +194,52 @@ func TestStartConcurrentAdmissionAndLostPodResponse(t *testing.T) {
 	}
 }
 
+func TestFirstStartExitPreservesPendingOperation(t *testing.T) {
+	s, in, client, _ := startFixture(t)
+	ctx := context.Background()
+	var out StartProgress
+	var err error
+	for range 2 {
+		out, err = s.Start(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out.Phase != "launching" || out.Worker == nil || out.Worker.PodUID == "" {
+		t.Fatal("missing persisted worker")
+	}
+	pods := client.CoreV1().Pods(out.Worker.Namespace)
+	pod, err := pods.Get(ctx, out.Worker.PodName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.Spec.NodeName = s.Profiles[in.ProfileID].NodeName
+	pod.Status.Phase = corev1.PodSucceeded
+	if _, err = pods.Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	client.ClearActions()
+	_, err = s.Start(ctx, in)
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution.Code != "WORKER_EXITED" {
+		t.Fatal("unexpected first-start exit", err)
+	}
+	for _, a := range client.Actions() {
+		if a.GetVerb() != "get" && a.GetVerb() != "list" {
+			t.Fatal("exit observation mutated resources", a.GetVerb())
+		}
+	}
+	var status, phase string
+	var raw []byte
+	if err := s.Pool.QueryRow(ctx, `SELECT status,phase,state FROM station.runtime_instance_executions WHERE operation_id=$1`, in.OperationID).Scan(&status, &phase, &raw); err != nil {
+		t.Fatal(err)
+	}
+	var stored startState
+	if json.Unmarshal(raw, &stored) != nil || status != "running" || phase != "launching" || stored.Worker.PodUID != out.Worker.PodUID || stored.SavedRecovery != nil || stored.Proof != nil {
+		t.Fatal("exit observation changed pending start")
+	}
+}
+
 func TestStartRejectsDifferentSourceAndRetriesSameRequestAfterCapacityReturns(t *testing.T) {
 	s, in, client, _ := startFixture(t)
 	ctx := context.Background()
