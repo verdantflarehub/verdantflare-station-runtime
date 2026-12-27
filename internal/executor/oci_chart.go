@@ -125,10 +125,7 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 		out.OCIChart = meta
 		copy(out.Hash[:], hashBytes)
 
-		chartTag := extractChartImageTag(meta.Values)
-		if chartTag != "" && out.Deployment != nil {
-			retagTargetImages(out.Deployment, chartTag)
-		}
+		image, _ := meta.Values["image"].(map[string]any)
 		// An operator conversion may rename the old monolithic target. Resolve its
 		// explicit control-plane Deployment from the verified package as well.
 		candidate, candidateErr := buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
@@ -137,6 +134,13 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 				preserveInstalledReplicaExpectations(&candidate, base)
 			}
 			out = candidate
+		} else if digest, present := image["digest"]; present && digest != "" {
+			if candidateErr != nil || len(out.SubordinateDeployments) != 0 ||
+				!applyVerifiedImagePin(out.Deployment, candidate.Deployment, image) {
+				return Target{}, false
+			}
+		} else if tag := extractChartImageTag(meta.Values); tag != "" {
+			retagTargetImages(out.Deployment, tag)
 		}
 	} else {
 		out, err = buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
@@ -579,6 +583,46 @@ func parseChartArchive(rawTGZ []byte, appID, releaseDigest, packageDigest string
 		Package:         append([]byte(nil), rawTGZ...),
 		ImageMigrations: migrations,
 	}, nil
+}
+
+// For a single-service package, keep the installed workload and copy only
+// the exact app image proved by both the Chart values and the dry run.
+func applyVerifiedImagePin(base, rendered *appsv1.Deployment, image map[string]any) bool {
+	repo, _ := image["repository"].(string)
+	tag, _ := image["tag"].(string)
+	digest, _ := image["digest"].(string)
+	if repo == "" || tag == "" || !appCenterDigest.MatchString(digest) ||
+		base == nil || rendered == nil || base.Namespace != rendered.Namespace || base.Name != rendered.Name ||
+		!compareUpgradeContainerPairs(base, rendered, false, nil, true) {
+		return false
+	}
+	want := repo + ":" + tag + "@" + digest
+	current, next := &base.Spec.Template.Spec, &rendered.Spec.Template.Spec
+	var updates []*corev1.Container
+	for group, pair := range [][2][]corev1.Container{
+		{current.Containers, next.Containers},
+		{current.InitContainers, next.InitContainers},
+	} {
+		refs := make(map[string]string, len(pair[1]))
+		for _, c := range pair[1] {
+			refs[c.Name] = c.Image
+		}
+		for i := range pair[0] {
+			c := &pair[0][i]
+			if refs[c.Name] == want {
+				updates = append(updates, c)
+			} else if refs[c.Name] != c.Image {
+				return false
+			}
+		}
+		if group == 0 && len(updates) == 0 {
+			return false
+		}
+	}
+	for _, c := range updates {
+		c.Image = want
+	}
+	return true
 }
 
 // retagTargetImages moves the application containers to the Chart image tag.

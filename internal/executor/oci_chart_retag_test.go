@@ -1,11 +1,61 @@
 package executor
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 )
+
+func TestVerifiedImagePinOnInstalledTarget(t *testing.T) {
+	const repo = "registry.example:5000/apps"
+	const tag = "speech-mcp-server-v0.2.29"
+	const old = repo + ":speech-mcp-server-v0.2.28"
+	digest := "sha256:" + strings.Repeat("a", 64)
+	want := repo + ":" + tag + "@" + digest
+	values := map[string]any{"repository": repo, "tag": tag, "digest": digest}
+	d := &appsv1.Deployment{}
+	d.Namespace, d.Name = "apps", "speech"
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "main", Image: old}, {Name: "sidecar", Image: "example/helper:v1.0.0"}}
+	d.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: old}}
+	next := d.DeepCopy()
+	next.Spec.Template.Spec.Containers[0].Image = want
+	next.Spec.Template.Spec.InitContainers[0].Image = want
+	next.Spec.Template.Spec.Containers[0].Args = []string{"chart-only"}
+	for _, from := range []string{old, old + "@sha256:" + strings.Repeat("c", 64), want} {
+		base := d.DeepCopy()
+		base.Spec.Template.Spec.Containers[0].Image = from
+		if !applyVerifiedImagePin(base, next, values) || !sameImages(base, next) || len(base.Spec.Template.Spec.Containers[0].Args) != 0 {
+			t.Fatal("pinned workload or installed settings changed")
+		}
+	}
+	for name, change := range map[string]func(*appsv1.Deployment){
+		"namespace": func(x *appsv1.Deployment) { x.Namespace = "other" },
+		"name":      func(x *appsv1.Deployment) { x.Name = "other" },
+		"wrong digest": func(x *appsv1.Deployment) {
+			x.Spec.Template.Spec.InitContainers[0].Image = repo + ":" + tag + "@sha256:" + strings.Repeat("b", 64)
+		},
+		"sidecar":          func(x *appsv1.Deployment) { x.Spec.Template.Spec.Containers[1].Image = "example/helper:v1.0.1" },
+		"missing init":     func(x *appsv1.Deployment) { x.Spec.Template.Spec.InitContainers = nil },
+		"duplicate":        func(x *appsv1.Deployment) { x.Spec.Template.Spec.Containers[1].Name = "main" },
+		"only init pinned": func(x *appsv1.Deployment) { x.Spec.Template.Spec.Containers[0].Image = old },
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, altered := d.DeepCopy(), next.DeepCopy()
+			change(altered)
+			if applyVerifiedImagePin(base, altered, values) || !reflect.DeepEqual(base, d) {
+				t.Fatal("unexpected target modification")
+			}
+		})
+	}
+	foreign := d.DeepCopy()
+	foreign.Spec.Template.Spec.Containers[0].Image = repo + ":other-v0.2.28"
+	if applyVerifiedImagePin(foreign, next, values) {
+		t.Fatal("changed repository family")
+	}
+}
 
 func TestRetagTargetImagesFollowsInitContainersReusingAppImage(t *testing.T) {
 	d := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
