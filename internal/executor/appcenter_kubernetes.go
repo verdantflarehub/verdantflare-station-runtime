@@ -108,7 +108,7 @@ func appCenterSubordinateMatches(t Target, wanted, live *appsv1.Deployment, acti
 // Compare actual container versions rather than a potentially stale installation
 // or Helm version. Unknown image migrations require an explicit migration path.
 func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
-	return compareUpgradeContainerPairs(live, target, false, nil)
+	return compareUpgradeContainerPairs(live, target, false, nil, false)
 }
 
 // ociChartUpgradeImagesAllowed permits an OCI Chart upgrade to add new pinned
@@ -116,17 +116,17 @@ func upgradeImagesAllowed(live, target *appsv1.Deployment) bool {
 // the primary pod) while still requiring every existing container to remain
 // present in its group and upgrade monotonically without downgrades.
 func ociChartUpgradeImagesAllowed(live, target *appsv1.Deployment) bool {
-	return compareUpgradeContainerPairs(live, target, true, nil)
+	return compareUpgradeContainerPairs(live, target, true, nil, false)
 }
 
 // ociChartUpgradeImagesAllowedWithMigrations additionally lets a container
 // change image family when the fixed package declares exactly that change for
 // this Deployment and container (see image_migrations.go).
 func ociChartUpgradeImagesAllowedWithMigrations(live, target *appsv1.Deployment, migrations []ImageMigration) bool {
-	return compareUpgradeContainerPairs(live, target, true, migrations)
+	return compareUpgradeContainerPairs(live, target, true, migrations, true)
 }
 
-func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bool, migrations []ImageMigration) bool {
+func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bool, migrations []ImageMigration, allowPinnedUpgrade bool) bool {
 	for _, pair := range [][2][]corev1.Container{
 		{live.Spec.Template.Spec.Containers, target.Spec.Template.Spec.Containers},
 		{live.Spec.Template.Spec.InitContainers, target.Spec.Template.Spec.InitContainers},
@@ -152,6 +152,14 @@ func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bo
 				return false
 			}
 			if c.Image == image {
+				continue
+			}
+			// Only verified OCI upgrades can introduce a digest. Leave the
+			// original references intact for exact manifest and rollout checks.
+			if allowPinnedUpgrade && (strings.Contains(c.Image, "@") || strings.Contains(image, "@")) {
+				if !pinnedImageUpgrade(c.Image, image) {
+					return false
+				}
 				continue
 			}
 			family, current, ok := stableImageVersion(c.Image)
@@ -187,6 +195,22 @@ func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bo
 		}
 	}
 	return true
+}
+
+// A changed pinned reference must advance within the same image family.
+// Never turn a digest into a mutable tag or repoint an existing version.
+func pinnedImageUpgrade(from, to string) bool {
+	oldTag, oldDigest, pinned := strings.Cut(from, "@")
+	newTag, newDigest, _ := strings.Cut(to, "@")
+	if (pinned && !appCenterDigest.MatchString(oldDigest)) || !appCenterDigest.MatchString(newDigest) {
+		return false
+	}
+	family, oldVersion, ok := stableImageVersion(oldTag)
+	nextFamily, newVersion, nextOK := stableImageVersion(newTag)
+	if !ok || !nextOK || family != nextFamily {
+		return false
+	}
+	return slices.Compare(oldVersion[:], newVersion[:]) < 0
 }
 
 func stableImageVersion(image string) (string, [3]uint64, bool) {
