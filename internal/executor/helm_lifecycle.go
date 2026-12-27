@@ -880,7 +880,7 @@ func (h *HelmLifecycle) RollbackUpgrade(ctx context.Context, t Target, station, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if t.OCIChart == nil || t.Deployment == nil || t.InstallationID == "" {
+	if t.OCIChart == nil || !appCenterDigest.MatchString(t.OCIChart.PackageDigest) || t.Deployment == nil || t.InstallationID == "" {
 		return errors.New("verified upgrade target is incomplete")
 	}
 	cfg, err := h.configuration(t.Deployment.Namespace)
@@ -895,32 +895,46 @@ func (h *HelmLifecycle) RollbackUpgrade(ctx context.Context, t Target, station, 
 		!releaseBoundToInstallation(current, t, station, org) || releasePackageDigest(current) != t.OCIChart.PackageDigest {
 		return nil
 	}
-	var prev *release.Release
-	for v := current.Version - 1; v >= 1; v-- {
+	version, err := previousUpgradeRevision(cfg, current.Version, t, station, org)
+	if err != nil {
+		return err
+	}
+	rb := action.NewRollback(cfg)
+	rb.Version = version
+	rb.DisableHooks = true
+	rb.Wait = false
+	return rb.Run(t.AppID)
+}
+
+func previousUpgradeRevision(cfg *action.Configuration, current int, t Target, station, org string) (int, error) {
+	for v := current - 1; v >= 1; v-- {
 		candidate, getErr := cfg.Releases.Get(t.AppID, v)
-		if getErr != nil || candidate == nil || candidate.Info == nil {
+		if errors.Is(getErr, driver.ErrReleaseNotFound) {
+			continue
+		}
+		if getErr != nil {
+			return 0, getErr
+		}
+		if candidate == nil || candidate.Info == nil {
 			continue
 		}
 		if candidate.Namespace != t.Deployment.Namespace || candidate.Manifest == "" ||
 			!releaseBoundToInstallation(candidate, t, station, org) {
 			continue
 		}
-		if releasePackageDigest(candidate) == t.OCIChart.PackageDigest {
+		digest := releasePackageDigest(candidate)
+		if digest == t.OCIChart.PackageDigest {
 			continue
 		}
 		if candidate.Info.Status == release.StatusSuperseded || candidate.Info.Status == release.StatusDeployed {
-			prev = candidate
-			break
+			// Never silently cross an unidentified package to an older revision.
+			if !appCenterDigest.MatchString(digest) {
+				return 0, errors.New("previous Helm release has no valid package digest")
+			}
+			return v, nil
 		}
 	}
-	if prev == nil {
-		return errors.New("previous Helm release is not bound to this installation")
-	}
-	rb := action.NewRollback(cfg)
-	rb.Version = prev.Version
-	rb.DisableHooks = true
-	rb.Wait = false
-	return rb.Run(t.AppID)
+	return 0, errors.New("previous Helm release is not bound to this installation")
 }
 
 func (h *HelmLifecycle) Uninstall(ctx context.Context, t Target, station, org string) (bool, error) {

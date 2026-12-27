@@ -167,8 +167,11 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		}
 		if action == "upgrade" && t.RecoveryBaselineID == "" && !t.AdoptExisting {
 			if rb, ok := k.Charts.(upgradeRollbacker); ok {
-				if rbErr := rb.RollbackUpgrade(ctx, t, station, org); rbErr != nil && ctx.Err() != nil {
-					return Result{}, rbErr
+				if rbErr := rb.RollbackUpgrade(ctx, t, station, org); rbErr != nil {
+					if ctx.Err() != nil {
+						return Result{}, rbErr
+					}
+					return failed("SERVICE_UNAVAILABLE", "Chart workload rollout and automatic rollback failed"), nil
 				}
 			}
 		}

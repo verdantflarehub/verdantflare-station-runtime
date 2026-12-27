@@ -258,6 +258,12 @@ func (l *operatorTestLifecycle) Ensure(ctx context.Context, t Target, actionName
 	return true, nil
 }
 
+type failedRollbackLifecycle struct{ *operatorTestLifecycle }
+
+func (failedRollbackLifecycle) RollbackUpgrade(context.Context, Target, string, string) error {
+	return fmt.Errorf("internal release history detail")
+}
+
 func (l *operatorTestLifecycle) RollbackUpgrade(_ context.Context, t Target, station, org string) error {
 	current, err := l.fix.cfg.Releases.Last(t.AppID)
 	if err != nil {
@@ -838,6 +844,13 @@ func TestTwoDeploymentOperatorFullLifecycle(t *testing.T) {
 		t.Fatalf("Degraded canary Deployment rejected InspectBound(restart): obs=%+v err=%v", degradedObs, dErr)
 	}
 
+	driver.Charts = failedRollbackLifecycle{lc}
+	res, err = driver.Step(ctx, upgFailTarget, "upgrade", upgFailOp, fix.stationID, fix.orgID)
+	if err != nil || res.Status != "failed" || res.Code != "SERVICE_UNAVAILABLE" ||
+		res.Message != "Chart workload rollout and automatic rollback failed" || fix.rolledBackTo != 0 {
+		t.Fatalf("expected sanitized rollback failure, got %+v err=%v", res, err)
+	}
+	driver.Charts = lc
 	res, err = driver.Step(ctx, upgFailTarget, "upgrade", upgFailOp, fix.stationID, fix.orgID)
 	if err != nil || res.Status != "failed" || res.Code != "SERVICE_UNAVAILABLE" || fix.rolledBackTo != 1 {
 		t.Fatalf("Expected failed canary upgrade to roll back to rev 1, got res=%+v err=%v rolledBackTo=%d", res, err, fix.rolledBackTo)

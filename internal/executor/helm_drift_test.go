@@ -12,6 +12,8 @@ import (
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/kube"
 	"helm.sh/helm/v3/pkg/release"
+	"helm.sh/helm/v3/pkg/storage"
+	"helm.sh/helm/v3/pkg/storage/driver"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -23,6 +25,40 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	restfake "k8s.io/client-go/rest/fake"
 )
+
+func TestPreviousUpgradeRevisionRequiresPackageDigest(t *testing.T) {
+	current := "sha256:" + strings.Repeat("a", 64)
+	old := "sha256:" + strings.Repeat("b", 64)
+	target := Target{AppID: "test", InstallationID: "install", OCIChart: &OCIChartMeta{PackageDigest: current},
+		Deployment: &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps"}}}
+	for _, tc := range []struct {
+		name, digest string
+		want         int
+	}{
+		{"valid", old, 2}, {"same", current, 1}, {"missing", "", 0}, {"invalid", "sha256:abc", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := driver.NewMemory()
+			db.SetNamespace("apps")
+			cfg := &action.Configuration{Releases: storage.Init(db)}
+			for i, digest := range []string{old, tc.digest} {
+				binding := map[string]any{"installationId": "install", "stationId": "station", "organizationId": "org"}
+				if digest != "" {
+					binding["packageDigest"] = digest
+				}
+				err := cfg.Releases.Create(&release.Release{Name: "test", Namespace: "apps", Version: i + 1, Manifest: "manifest",
+					Info: &release.Info{Status: release.StatusSuperseded}, Config: map[string]any{"station": binding}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := previousUpgradeRevision(cfg, 3, target, "station", "org")
+			if got != tc.want || (err != nil) != (tc.want == 0) {
+				t.Fatalf("revision %d, error %v", got, err)
+			}
+		})
+	}
+}
 
 type driftCheckKube struct {
 	kube.Interface
