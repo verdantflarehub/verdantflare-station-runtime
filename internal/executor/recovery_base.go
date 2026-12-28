@@ -232,6 +232,11 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 	digest := t.inspectionUpgradeDigest
 	t.inspectionUpgradeDigest = ""
 	legacy := h3Original(rel, t, station, org, digest, t.Deployment)
+	photo := pcOriginal(cfg, rel, t, station, org, digest, t.Deployment)
+	if photo {
+		t.Deployment = t.Deployment.DeepCopy()
+		t.Deployment.Spec.Template.Spec.Containers[0].Image = pcRecorded
+	}
 	if legacy {
 		t.Deployment = t.Deployment.DeepCopy()
 		t.Deployment.Spec.Template.Spec.Containers[0].Image = h3Image + "0.1.18"
@@ -279,6 +284,15 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 				a, _ := meta.Accessor(info.Object)
 				if a == nil || string(a.GetUID()) != t.ExpectedUID {
 					return Target{}, errors.New("installed workload UID changed")
+				}
+				if photo {
+					if !pcOriginal(cfg, rel, t, station, org, digest, h3Observed(info.Object)) {
+						return Target{}, errors.New("PhotoCraft source changed during inspection")
+					}
+					observedObject, err = pcRecordedCopy(info.Object)
+					if err != nil {
+						return Target{}, err
+					}
 				}
 				if legacy {
 					if !h3Original(rel, t, station, org, digest, h3Observed(info.Object)) {

@@ -401,6 +401,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 			target, err = renderedChartDeployment(manifest, t.Deployment.Name, t.Deployment.Namespace)
 			if err == nil {
 				present, err = releaseResourcesForUpgrade(cfg, current, target, func(live runtime.Object) bool {
+					if t.AppID == "photocraft" {
+						return pcDeployment(target, pcRepository+"-control-v0.2.13", pcRepository+"-v0.2.13") && pcOriginal(cfg, current, t, station, org, t.OCIChart.PackageDigest, h3Observed(live))
+					}
 					return h3Controller(target, "0.1.21") && h3Original(current, t, station, org, t.OCIChart.PackageDigest, h3Observed(live))
 				}, nil)
 			}
@@ -529,7 +532,11 @@ func releaseResourcesForUpgrade(cfg *action.Configuration, rel *release.Release,
 		if target != nil && kind == "Deployment" && info.Name == target.Name && info.Namespace == target.Namespace {
 			if legacy != nil && legacy(info.Object) {
 				// Compare the complete original manifest against a copy with just the recorded image restored.
-				observedObject, err = h3RecordedCopy(info.Object)
+				if rel.Name == "photocraft" {
+					observedObject, err = pcRecordedCopy(info.Object)
+				} else {
+					observedObject, err = h3RecordedCopy(info.Object)
+				}
 			} else {
 				expected, err = reconciledDeploymentExpectation(expected, info.Object, target)
 			}
