@@ -177,7 +177,11 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 				continue
 			}
 			candidate := Target{AppID: in.AppId, Version: in.AppVersion, InstallationID: in.InstallationId, ExpectedUID: string(live.UID), Deployment: live.DeepCopy()}
-			if in.Action == "upgrade" && guard.SchemaVersion == 2 {
+			// A force retry uses the same pinned source and destination proof.
+			// The force protocol validates the prior busy operation separately.
+			jimengRetry := guard.SchemaVersion == appCenterForceUpgradeProtocol &&
+				in.AppId == "jimeng" && in.AppVersion == "0.1.16" && guard.TemplateDigest == jimengDestination
+			if in.Action == "upgrade" && (guard.SchemaVersion == 2 || jimengRetry) {
 				candidate.inspectionUpgradeDigest = guard.TemplateDigest
 			}
 			expected, err := verifier.InstalledOCIBase(ctx, candidate, in.StationId, in.OrganizationId)
