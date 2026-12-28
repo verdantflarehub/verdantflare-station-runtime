@@ -102,6 +102,7 @@ func chartValues(t Target, station, org string) map[string]interface{} {
 	}
 	applyVideoBridgeSite(t, station, org, values)
 	applyMusicHandoffSite(t, station, org, values)
+	applyBudgetSite(t, station, org, values)
 	applyImagePhotoSite(t, station, org, values)
 	return values
 }
@@ -365,6 +366,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	}
 	if actionName == "upgrade" {
 		if err := checkMusicHandoffUpgrade(t.AppID, current.Config, vals); err != nil {
+			return false, err
+		}
+		if err := checkBudgetUpgrade(t.AppID, current.Config, vals); err != nil {
 			return false, err
 		}
 		if err := checkImagePhotoUpgrade(t.AppID, current.Config, vals); err != nil {
