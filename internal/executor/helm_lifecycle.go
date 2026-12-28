@@ -385,7 +385,15 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		return false, err
 	}
 	if current.Manifest != "" {
-		present, err := releaseResourcesPresent(cfg, current)
+		// Jimeng's Deployment is still at the recorded image. Compare the
+		// metadata against the original release, outside image reconciliation.
+		var compareConfig func(runtime.Object, runtime.Object) runtime.Object
+		if actionName == "upgrade" && t.AppID == "jimeng" && t.OCIChart.PackageDigest == jimengDestination {
+			compareConfig = func(expected, live runtime.Object) runtime.Object {
+				return jimengComparison(current, t, station, org, t.OCIChart.PackageDigest, expected, live)
+			}
+		}
+		present, err := releaseResourcesForUpgrade(cfg, current, nil, nil, compareConfig)
 		if err != nil && actionName == "upgrade" && !sameReleaseTarget(current, t.OCIChart.PackageDigest, vals) {
 			// A verified release may reconcile an image that was deployed early.
 			// All other controlled resources and fields must still match.
@@ -394,9 +402,7 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 			if err == nil {
 				present, err = releaseResourcesForUpgrade(cfg, current, target, func(live runtime.Object) bool {
 					return h3Controller(target, "0.1.21") && h3Original(current, t, station, org, t.OCIChart.PackageDigest, h3Observed(live))
-				}, func(expected, live runtime.Object) runtime.Object {
-					return jimengComparison(current, t, station, org, t.OCIChart.PackageDigest, expected, live)
-				})
+				}, nil)
 			}
 		}
 		if err != nil {
