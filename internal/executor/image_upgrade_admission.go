@@ -27,6 +27,7 @@ const imageUpgradeDrainTokenEnv = "STATION_IMAGE_UPGRADE_DRAIN_TOKEN"
 const imageUpgradeAdmissionProtocol = 2
 
 var (
+	errImageDrainClosed           = fmt.Errorf("%w: Image drain expired or released", errOCIInstallationBusy)
 	errImageUpgradeDraining       = errors.New("image tasks are draining")
 	errImageUpgradeAdmissionRetry = errors.New("Image upgrade admission must be read back on the original operation")
 )
@@ -81,7 +82,10 @@ func imageUpgradeAdmission(ctx context.Context, namespace, operation, action str
 	if action == "release" && state.Phase == "open" {
 		return nil
 	}
-	if state.Phase == "conflict" || state.Phase == "expired" || state.Phase == "released" {
+	if state.Phase == "expired" || state.Phase == "released" {
+		return errImageDrainClosed
+	}
+	if state.Phase == "conflict" {
 		return fmt.Errorf("%w: Image upgrade admission %s", errOCIInstallationBusy, state.Phase)
 	}
 	if action == "drain" && state.Queued != nil && state.Running != nil && *state.Queued >= 0 && *state.Running >= 0 {
@@ -166,7 +170,29 @@ func (h *HelmLifecycle) FinishImageUpgrade(ctx context.Context, t Target, statio
 	if !reflect.DeepEqual(binding, t.ImageUpgrade.helmValues()) {
 		return errors.New("Image upgrade task volume changed before its admission gate could be released")
 	}
-	return finishImageAdmission(imageUpgradeAdmission(ctx, t.Deployment.Namespace, t.ImageUpgrade.operation, "release", defaultChannelActivityProbe()), t, t.ImageUpgrade.operation)
+	return closeImageAdmission(ctx, t.Deployment.Namespace, t.ImageUpgrade.operation, t, defaultChannelActivityProbe())
+}
+
+// Protocol 2 only releases a held gate. Replaying drain on the same operation
+// confirms expiry or advances an idle gate to held so it can be released.
+// A conflicting owner or an ambiguous response must never count as success.
+func closeImageAdmission(ctx context.Context, ns, operation string, t Target, probe channelActivityProbe) error {
+	release := func() error { return imageUpgradeAdmission(ctx, ns, operation, "release", probe) }
+	err := release()
+	if t.update == nil || !errors.Is(err, errOCIInstallationBusy) {
+		return finishImageAdmission(err, t, operation)
+	}
+	if errors.Is(err, errImageDrainClosed) {
+		return nil
+	}
+	err = imageUpgradeAdmission(ctx, ns, operation, "drain", probe)
+	if errors.Is(err, errImageDrainClosed) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return release()
 }
 
 // finishImageAdmission maps the release result. A force upgrade drains once

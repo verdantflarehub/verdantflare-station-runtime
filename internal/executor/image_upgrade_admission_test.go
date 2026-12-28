@@ -253,3 +253,44 @@ func TestImageUpgradeAdmissionIsolatedHTTP(t *testing.T) {
 	request("drain", errOCIInstallationBusy)
 	call("/fixture/new", 201)
 }
+
+func TestUnifiedUpgradeImageReleaseRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		phase   string
+		ok      bool
+		actions string
+	}{
+		{"expired", true, "release drain"}, {"released", true, "release drain"}, {"held", true, "release drain release"}, {"conflict", false, "release drain"}, {"draining", false, "release drain"}, {"unknown", false, "release drain"},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			op := uuid.NewString()
+			var actions []string
+			probe := channelActivityProbe{Getenv: func(string) string { return strings.Repeat("i", 32) }, Do: func(r *http.Request) (*http.Response, error) {
+				var q struct {
+					Operation string `json:"operation_id"`
+					Action    string `json:"action"`
+				}
+				if json.NewDecoder(r.Body).Decode(&q) != nil || q.Operation != op {
+					t.Fatal("operation changed")
+				}
+				actions = append(actions, q.Action)
+				phase := tc.phase
+				if len(actions) == 1 {
+					phase = "conflict"
+				} else if len(actions) == 3 {
+					phase = "open"
+				}
+				running := 0
+				if phase == "draining" {
+					running = 1
+				}
+				raw, _ := json.Marshal(map[string]any{"schema_version": 2, "operation_id": op, "phase": phase, "queued": 0, "running": running})
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+			}}
+			err := closeImageAdmission(context.Background(), "station-app", op, Target{update: &upgradePolicy{}}, probe)
+			if (err == nil) != tc.ok || strings.Join(actions, " ") != tc.actions {
+				t.Fatalf("actions %v error %v", actions, err)
+			}
+		})
+	}
+}
