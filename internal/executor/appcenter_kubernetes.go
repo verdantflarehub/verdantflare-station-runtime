@@ -127,7 +127,11 @@ func ociChartUpgradeImagesAllowedWithMigrations(live, target *appsv1.Deployment,
 }
 
 func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bool, migrations []ImageMigration, allowPinnedUpgrade bool) bool {
-	for _, pair := range [][2][]corev1.Container{
+	// New containers can reuse an exact digest only when an existing regular
+	// container advances to that same pin in this verified OCI upgrade.
+	sharedPins := map[string]bool{}
+	names := map[string]bool{}
+	for group, pair := range [][2][]corev1.Container{
 		{live.Spec.Template.Spec.Containers, target.Spec.Template.Spec.Containers},
 		{live.Spec.Template.Spec.InitContainers, target.Spec.Template.Spec.InitContainers},
 	} {
@@ -142,6 +146,10 @@ func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bo
 			if _, dup := images[c.Name]; dup {
 				return false
 			}
+			if names[c.Name] {
+				return false
+			}
+			names[c.Name] = true
 			images[c.Name] = c.Image
 		}
 		existing := make(map[string]bool, len(pair[0]))
@@ -159,6 +167,9 @@ func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bo
 			if allowPinnedUpgrade && (strings.Contains(c.Image, "@") || strings.Contains(image, "@")) {
 				if !pinnedImageUpgrade(c.Image, image) {
 					return false
+				}
+				if group == 0 {
+					sharedPins[image] = true
 				}
 				continue
 			}
@@ -186,7 +197,7 @@ func compareUpgradeContainerPairs(live, target *appsv1.Deployment, allowAdded bo
 		}
 		if allowAdded {
 			for _, c := range pair[1] {
-				if !existing[c.Name] {
+				if !existing[c.Name] && !sharedPins[c.Image] {
 					if _, _, ok := stableImageVersion(c.Image); !ok {
 						return false
 					}

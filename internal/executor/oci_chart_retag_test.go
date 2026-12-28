@@ -76,3 +76,39 @@ func TestRetagTargetImagesFollowsInitContainersReusingAppImage(t *testing.T) {
 		t.Fatalf("unrelated init image must keep its fixed reference: %s", got)
 	}
 }
+
+func TestVerifiedImagePinAddsOnlySharedAppImage(t *testing.T) {
+	const repo = "registry.example/app"
+	const tag = "sample-v0.1.8"
+	digest := "sha256:" + strings.Repeat("a", 64)
+	want := repo + ":" + tag + "@" + digest
+	values := map[string]any{"repository": repo, "tag": tag, "digest": digest}
+	d := &appsv1.Deployment{}
+	d.Spec.Template.Spec.Containers = []corev1.Container{{Name: "gateway", Image: repo + ":sample-v0.1.7@sha256:" + strings.Repeat("b", 64)}}
+	next := d.DeepCopy()
+	next.Spec.Template.Spec.Containers = []corev1.Container{{Name: "gateway", Image: want}, {Name: "browser", Image: want}}
+	next.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "prepare", Image: want}}
+	base := d.DeepCopy()
+	if !applyVerifiedImagePin(base, next, values) || !sameImages(base, next) || !ociChartUpgradeImagesAllowedWithMigrations(d, next, nil) || ociChartUpgradeImagesAllowed(d, next) {
+		t.Fatal("verified upgrade failed or unverified upgrade accepted")
+	}
+	for _, other := range []string{want + "f", repo + ":" + tag + "@sha256:" + strings.Repeat("c", 64), "example/app:v1.0.0@" + digest} {
+		for _, init := range []bool{true, false} {
+			altered := next.DeepCopy()
+			if init {
+				altered.Spec.Template.Spec.InitContainers[0].Image = other
+			} else {
+				altered.Spec.Template.Spec.Containers[1].Image = other
+			}
+			base = d.DeepCopy()
+			if applyVerifiedImagePin(base, altered, values) || !reflect.DeepEqual(base, d) || ociChartUpgradeImagesAllowedWithMigrations(d, altered, nil) {
+				t.Fatal("foreign image accepted or installed template changed")
+			}
+		}
+	}
+	dup := next.DeepCopy()
+	dup.Spec.Template.Spec.InitContainers[0].Name = "browser"
+	if applyVerifiedImagePin(d.DeepCopy(), dup, values) || ociChartUpgradeImagesAllowedWithMigrations(d, dup, nil) {
+		t.Fatal("duplicate name accepted")
+	}
+}

@@ -609,12 +609,13 @@ func applyVerifiedImagePin(base, rendered *appsv1.Deployment, image map[string]a
 	digest, _ := image["digest"].(string)
 	if repo == "" || tag == "" || !appCenterDigest.MatchString(digest) ||
 		base == nil || rendered == nil || base.Namespace != rendered.Namespace || base.Name != rendered.Name ||
-		!compareUpgradeContainerPairs(base, rendered, false, nil, true) {
+		!compareUpgradeContainerPairs(base, rendered, true, nil, true) {
 		return false
 	}
 	want := repo + ":" + tag + "@" + digest
 	current, next := &base.Spec.Template.Spec, &rendered.Spec.Template.Spec
 	var updates []*corev1.Container
+	var additions [2][]corev1.Container
 	for group, pair := range [][2][]corev1.Container{
 		{current.Containers, next.Containers},
 		{current.InitContainers, next.InitContainers},
@@ -625,10 +626,22 @@ func applyVerifiedImagePin(base, rendered *appsv1.Deployment, image map[string]a
 		}
 		for i := range pair[0] {
 			c := &pair[0][i]
-			if refs[c.Name] == want {
+			ref := refs[c.Name]
+			delete(refs, c.Name)
+			if ref == want {
 				updates = append(updates, c)
-			} else if refs[c.Name] != c.Image {
+			} else if ref != c.Image {
 				return false
+			}
+		}
+		// Keep the installed settings. Helm supplies the new container spec
+		// from the verified package, only its identity is needed here.
+		for _, c := range pair[1] {
+			if _, added := refs[c.Name]; added {
+				if c.Image != want {
+					return false
+				}
+				additions[group] = append(additions[group], corev1.Container{Name: c.Name, Image: want})
 			}
 		}
 		if group == 0 && len(updates) == 0 {
@@ -638,6 +651,8 @@ func applyVerifiedImagePin(base, rendered *appsv1.Deployment, image map[string]a
 	for _, c := range updates {
 		c.Image = want
 	}
+	current.Containers = append(current.Containers, additions[0]...)
+	current.InitContainers = append(current.InitContainers, additions[1]...)
 	return true
 }
 
