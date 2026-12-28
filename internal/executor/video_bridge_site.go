@@ -74,12 +74,34 @@ func checkVideoBridgeUpgrade(app string, previous, next map[string]any) error {
 }
 
 func applyImagePhotoSite(t Target, station, org string, values map[string]any) {
+	if matchesBridgeSite(t, station, org, "STATION_PHOTOCRAFT_SPEC_TARGETS") {
+		switch t.AppID {
+		case "image-mcp":
+			values["photoCraftSpecEnabled"] = true
+		case "photocraft":
+			values["operationSpec"] = map[string]any{"enabled": true}
+		}
+	}
 	if t.AppID == "image-mcp" && matchesBridgeSite(t, station, org, "STATION_IMAGE_TRYON_TARGETS") {
 		values[tryonPhotos] = true
 	}
 }
 
+func photoCraftSpecEnabled(app string, values map[string]any) bool {
+	switch app {
+	case "image-mcp":
+		return values["photoCraftSpecEnabled"] == true
+	case "photocraft":
+		settings, _ := values["operationSpec"].(map[string]any)
+		return settings["enabled"] == true
+	}
+	return false
+}
+
 func checkImagePhotoUpgrade(app string, previous, next map[string]any) error {
+	if photoCraftSpecEnabled(app, previous) && !photoCraftSpecEnabled(app, next) {
+		return errors.New("PhotoCraft operation metadata is active: configure the verified target package before upgrading")
+	}
 	if app == "image-mcp" && previous[tryonPhotos] == true && next[tryonPhotos] != true {
 		return errors.New("Image private photo access is active: configure the verified target package before upgrading")
 	}
