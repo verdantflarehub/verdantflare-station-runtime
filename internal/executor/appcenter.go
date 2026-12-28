@@ -44,6 +44,9 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 		c.ExpectedWorkloadUid != "" || c.PreinstalledRelease != nil {
 		return invalid
 	}
+	if g.SchemaVersion != unifiedUpgrade && (g.RequireIdle || g.KeepStopped) {
+		return invalid
+	}
 	if g.SchemaVersion == appCenterForceUpgradeProtocol {
 		// A force upgrade overrides one earlier INSTALLATION_BUSY refusal and is
 		// never combined with recovery.
@@ -52,7 +55,7 @@ func validateAppCenterRequest(in *pb.AppCenterRequest) error {
 			g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
 			return invalid
 		}
-	} else if g.SchemaVersion == appCenterAbsentDeleteProtocol {
+	} else if g.SchemaVersion == appCenterAbsentDeleteProtocol || g.SchemaVersion == unifiedUpgrade {
 		if g.ForceBasisOperationId != "" || g.RecoveryBaselineId != "" || g.RecoveryBaselineDigest != "" {
 			return invalid
 		}
@@ -86,6 +89,7 @@ const appCenterForceUpgradeProtocol = 5
 // Version 6 is an idempotent delete when the bound workload is already absent
 // (for example, cleaning up an incomplete/failed installation record).
 const appCenterAbsentDeleteProtocol = 6
+const unifiedUpgrade = 7
 
 // Version 2 fences same-version recovery against rollback to an executor that
 // predates the live-image version floor. Other commands retain protocol 1.
@@ -97,7 +101,7 @@ func appCenterProtocolSupported(version uint32, action string) bool {
 		return action == "upgrade"
 	case 4:
 		return action == "install"
-	case appCenterForceUpgradeProtocol:
+	case appCenterForceUpgradeProtocol, unifiedUpgrade:
 		return action == "upgrade"
 	case appCenterAbsentDeleteProtocol:
 		return action == "delete"
@@ -125,6 +129,9 @@ func bindAppCenterTarget(t Target, in *pb.AppRequest, guard *pb.AppCenterGuard) 
 	t.AdoptExisting = guard.SchemaVersion == 4
 	t.AbsentDelete = guard.SchemaVersion == appCenterAbsentDeleteProtocol
 	t.RecoveryBaselineID, t.RecoveryBaselineDigest = guard.RecoveryBaselineId, guard.RecoveryBaselineDigest
+	if guard.SchemaVersion == unifiedUpgrade {
+		t.update = &upgradePolicy{idle: guard.RequireIdle, stopped: guard.KeepStopped}
+	}
 	if guard.SchemaVersion == appCenterForceUpgradeProtocol {
 		t.ForceUpgrade, t.ForceBasisOperationID = true, guard.ForceBasisOperationId
 	}

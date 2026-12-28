@@ -108,8 +108,8 @@ type imageUpgradeBinding struct {
 	volume    string
 }
 
-func (k *Kubernetes) imageUpgradeBinding(ctx context.Context, d *appsv1.Deployment, operation string) (*imageUpgradeBinding, error) {
-	if d.Spec.Replicas != nil && *d.Spec.Replicas != 1 {
+func (k *Kubernetes) imageUpgradeBinding(ctx context.Context, d *appsv1.Deployment, operation string, stopped ...bool) (*imageUpgradeBinding, error) {
+	if d.Spec.Replicas != nil && *d.Spec.Replicas != 1 && !(len(stopped) > 0 && stopped[0] && *d.Spec.Replicas == 0) {
 		return nil, errors.New("Image task admission requires exactly one replica")
 	}
 	store, err := imageTaskStore(d, true)
@@ -301,7 +301,7 @@ func checkImageUpgradeTaskStore(t Target, previous, next string) error {
 	if err != nil {
 		return err
 	}
-	if target.Spec.Replicas != nil && *target.Spec.Replicas != 1 {
+	if target.Spec.Replicas != nil && *target.Spec.Replicas != 1 && !(t.update != nil && t.update.stopped && *target.Spec.Replicas == 0) {
 		return errors.New("Image task admission requires exactly one target replica")
 	}
 	prior, err := imageTaskStore(old, false)

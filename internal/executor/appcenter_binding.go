@@ -17,6 +17,7 @@ import (
 // entry. The accepted request/guard still supplies installation identity and OCI
 // digests. No package bytes or credential values are added to the wire API.
 type appCenterTargetBinding struct {
+	UpgradeActivity        json.RawMessage       `json:"upgradeActivity,omitempty"`
 	SchemaVersion          int                   `json:"schemaVersion"`
 	AppID                  string                `json:"appId"`
 	AppVersion             string                `json:"appVersion"`

@@ -25,7 +25,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 	if k.Charts == nil {
 		return failed("SERVICE_UNAVAILABLE", "Helm execution is unavailable"), nil
 	}
-	if t.ForceUpgrade && (action != "upgrade" || t.RecoveryBaselineID != "" || t.AdoptExisting) {
+	if (t.ForceUpgrade || t.update != nil) && (action != "upgrade" || t.RecoveryBaselineID != "" || t.AdoptExisting) {
 		return failed("CONFLICT", errForceUnsupported.Error()+": force mode applies only to managed app upgrades; upgrade was not executed"), nil
 	}
 	deployments := k.Client.AppsV1().Deployments(t.Deployment.Namespace)
@@ -68,12 +68,15 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		creationOperation = live.Annotations[appCenterOperationKey]
 	}
 	if t.AppID == "image-mcp" && action == "upgrade" && t.RecoveryBaselineID == "" {
-		t.ImageUpgrade, err = k.imageUpgradeBinding(ctx, live, operation)
+		t.ImageUpgrade, err = k.imageUpgradeBinding(ctx, live, operation, t.update != nil && t.update.stopped)
 		if err != nil {
 			return failed("SERVICE_UNAVAILABLE", err.Error()), nil
 		}
 	}
-	if t.ForceUpgrade {
+	if t.update != nil && (live == nil || t.update.stopped != (live.Spec.Replicas != nil && *live.Spec.Replicas == 0)) {
+		return failed("CONFLICT", "Upgrade running state changed"), nil
+	}
+	if t.ForceUpgrade || t.update != nil {
 		t.forceOperationID = operation
 	}
 	changed, err := k.Charts.Ensure(ctx, t, action, creationOperation, station, org)
@@ -162,7 +165,14 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 		}
 	}
 	if primaryRolloutFailed || subordinateRolloutFailed {
-		if aborter, ok := k.Charts.(forceUpgradeFinisher); ok && t.ForceUpgrade {
+		if t.update != nil && t.ImageUpgrade != nil {
+			if finisher, ok := k.Charts.(interface {
+				FinishImageUpgrade(context.Context, Target, string, string) error
+			}); ok {
+				_ = finisher.FinishImageUpgrade(ctx, t, station, org)
+			}
+		}
+		if aborter, ok := k.Charts.(forceUpgradeFinisher); ok && (t.ForceUpgrade || t.update != nil) {
 			aborter.AbortForceUpgrade(ctx, t, operation)
 		}
 		if action == "upgrade" && t.RecoveryBaselineID == "" && !t.AdoptExisting {
@@ -196,7 +206,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 				return Result{"running", "installing", "", ""}, nil
 			}
 		}
-		if t.ForceUpgrade {
+		if t.ForceUpgrade || (t.update != nil && t.ImageUpgrade == nil) {
 			finisher, ok := k.Charts.(forceUpgradeFinisher)
 			if !ok {
 				return failed("SERVICE_UNAVAILABLE", "Force upgrade admission release is unavailable"), nil

@@ -48,6 +48,7 @@ type Target struct {
 	ForceUpgrade          bool
 	ForceBasisOperationID string
 	forceOperationID      string
+	update                *upgradePolicy
 
 	inspectionUpgradeDigest string
 }

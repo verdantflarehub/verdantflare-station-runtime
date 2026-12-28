@@ -181,7 +181,7 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 			// The force protocol validates the prior busy operation separately.
 			jimengRetry := guard.SchemaVersion == appCenterForceUpgradeProtocol &&
 				in.AppId == "jimeng" && in.AppVersion == "0.1.16" && guard.TemplateDigest == jimengDestination
-			if in.Action == "upgrade" && (guard.SchemaVersion == 2 || jimengRetry) {
+			if in.Action == "upgrade" && (guard.SchemaVersion == 2 || guard.SchemaVersion == unifiedUpgrade || jimengRetry) {
 				candidate.inspectionUpgradeDigest = guard.TemplateDigest
 			}
 			expected, err := verifier.InstalledOCIBase(ctx, candidate, in.StationId, in.OrganizationId)

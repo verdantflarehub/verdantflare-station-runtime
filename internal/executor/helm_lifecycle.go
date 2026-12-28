@@ -422,7 +422,7 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		return false, errors.New("existing Helm release has different installation values")
 	}
 	// A force upgrade skips this refusal; it only closes admission before Helm.
-	if actionName == "upgrade" && current.Manifest != "" && !t.ForceUpgrade {
+	if actionName == "upgrade" && current.Manifest != "" && !t.ForceUpgrade && t.update == nil {
 		if err := checkChannelActivity(ctx, current, t.AppID, t.Deployment.Namespace, t.Deployment.Name, h.channelProbe()); err != nil {
 			return false, err
 		}
@@ -431,15 +431,17 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		if err := checkImageUpgradeTaskStore(t, current.Manifest, manifest); err != nil {
 			return false, err
 		}
-		err := imageUpgradeAdmission(ctx, t.Deployment.Namespace, t.ImageUpgrade.operation, "drain", defaultChannelActivityProbe())
-		if t.ForceUpgrade && err != nil && ctx.Err() == nil {
-			// Force mode closes admission once and replaces the release without
-			// waiting for queued, running or unconfirmed tasks to drain.
-			slog.Warn("force_upgrade_image_drain_skipped", "operation_id", t.ImageUpgrade.operation, "error", err.Error())
-			err = nil
-		}
-		if err != nil {
-			return false, err
+		if t.update == nil {
+			err := imageUpgradeAdmission(ctx, t.Deployment.Namespace, t.ImageUpgrade.operation, "drain", defaultChannelActivityProbe())
+			if t.ForceUpgrade && err != nil && ctx.Err() == nil {
+				// Force mode closes admission once and replaces the release without
+				// waiting for queued, running or unconfirmed tasks to drain.
+				slog.Warn("force_upgrade_image_drain_skipped", "operation_id", t.ImageUpgrade.operation, "error", err.Error())
+				err = nil
+			}
+			if err != nil {
+				return false, err
+			}
 		}
 		vals["station"].(map[string]interface{})["imageUpgradeAdmission"] = t.ImageUpgrade.helmValues()
 	}
@@ -457,7 +459,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		_, err := upgrade.RunWithContext(ctx, t.AppID, chart, vals)
 		return err
 	}
-	if actionName == "upgrade" && t.ForceUpgrade {
+	if t.update != nil {
+		err = runUpdate(ctx, current, t, t.forceOperationID, h.channelProbe(), run)
+	} else if actionName == "upgrade" && t.ForceUpgrade {
 		err = runForceUpgrade(ctx, current, t, t.forceOperationID, h.forceHandoverEnv(), run)
 	} else {
 		err = run()
@@ -1108,6 +1112,11 @@ func (p *stationPostRenderer) Run(in *bytes.Buffer) (*bytes.Buffer, error) {
 		}
 		metadata["annotations"] = annotations
 		raw["metadata"] = metadata
+		if p.target.update != nil && p.target.update.stopped && raw["kind"] == "Deployment" {
+			if err := unstructured.SetNestedField(raw, int64(0), "spec", "replicas"); err != nil {
+				return nil, err
+			}
+		}
 		encoded, err := yaml.Marshal(raw)
 		if err != nil {
 			return nil, err

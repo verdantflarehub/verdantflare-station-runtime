@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -82,6 +83,15 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		boundHash := operationHash(in, true)
 		if string(savedHash) != string(hash[:]) && (guard != nil || targetExists || string(savedHash) != string(boundHash[:])) {
 			return nil, status.Error(codes.AlreadyExists, "Operation ID payload conflict")
+		}
+		if guard != nil && guard.SchemaVersion == unifiedUpgrade {
+			var stored struct {
+				Activity *pb.UpgradeActivity `json:"upgradeActivity"`
+			}
+			if json.Unmarshal(savedBinding, &stored) != nil {
+				return nil, status.Error(codes.FailedPrecondition, "Invalid upgrade state")
+			}
+			out.Activity = stored.Activity
 		}
 		if out.Status != "running" {
 			return out, nil
@@ -221,7 +231,21 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		// Kubernetes/network uncertainty is retryable; preserve the operation and start time.
 		return nil, status.Error(codes.Unavailable, "Kubernetes observation unavailable; retry original operation")
 	}
-	return s.finish(ctx, tx, in.OperationId, result)
+	if policy := boundTarget.update; policy != nil && policy.activity != nil {
+		out.Activity = policy.activity
+		raw, e := json.Marshal(policy.activity)
+		if e != nil {
+			return nil, e
+		}
+		if _, e = tx.Exec(ctx, `UPDATE station.runtime_app_executions SET target_binding=jsonb_set(target_binding,'{upgradeActivity}',$2::jsonb) WHERE operation_id=$1`, in.OperationId, raw); e != nil {
+			return nil, status.Error(codes.Unavailable, "Cannot persist upgrade check")
+		}
+	}
+	progress, e := s.finish(ctx, tx, in.OperationId, result)
+	if e == nil {
+		progress.Activity = out.Activity
+	}
+	return progress, e
 }
 func (s *Service) finish(ctx context.Context, tx pgx.Tx, id string, r Result) (*pb.AppProgress, error) {
 	if _, err := tx.Exec(ctx, `UPDATE station.runtime_app_executions SET status=$2,phase=$3,error_code=$4,error_message=$5,updated_at=now() WHERE operation_id=$1`, id, r.Status, r.Phase, r.Code, r.Message); err != nil {

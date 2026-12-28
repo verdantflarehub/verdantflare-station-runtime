@@ -310,6 +310,75 @@ func (x *AppCenterInspection) GetRecoveryBaselineDigest() string {
 	return ""
 }
 
+// Installation-level facts only. Missing count always means unknown.
+type UpgradeActivity struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ActiveCount   *int64                 `protobuf:"varint,1,opt,name=active_count,json=activeCount,proto3,oneof" json:"active_count,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	CheckedAt     string                 `protobuf:"bytes,3,opt,name=checked_at,json=checkedAt,proto3" json:"checked_at,omitempty"`
+	Admission     string                 `protobuf:"bytes,4,opt,name=admission,proto3" json:"admission,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpgradeActivity) Reset() {
+	*x = UpgradeActivity{}
+	mi := &file_app_runtime_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpgradeActivity) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpgradeActivity) ProtoMessage() {}
+
+func (x *UpgradeActivity) ProtoReflect() protoreflect.Message {
+	mi := &file_app_runtime_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpgradeActivity.ProtoReflect.Descriptor instead.
+func (*UpgradeActivity) Descriptor() ([]byte, []int) {
+	return file_app_runtime_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *UpgradeActivity) GetActiveCount() int64 {
+	if x != nil && x.ActiveCount != nil {
+		return *x.ActiveCount
+	}
+	return 0
+}
+
+func (x *UpgradeActivity) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *UpgradeActivity) GetCheckedAt() string {
+	if x != nil {
+		return x.CheckedAt
+	}
+	return ""
+}
+
+func (x *UpgradeActivity) GetAdmission() string {
+	if x != nil {
+		return x.Admission
+	}
+	return ""
+}
+
 type AppCenterObservation struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	SchemaVersion  uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
@@ -318,13 +387,14 @@ type AppCenterObservation struct {
 	WorkloadName   string                 `protobuf:"bytes,4,opt,name=workload_name,json=workloadName,proto3" json:"workload_name,omitempty"`
 	WorkloadUid    string                 `protobuf:"bytes,5,opt,name=workload_uid,json=workloadUid,proto3" json:"workload_uid,omitempty"`
 	State          string                 `protobuf:"bytes,6,opt,name=state,proto3" json:"state,omitempty"`
+	Activity       *UpgradeActivity       `protobuf:"bytes,7,opt,name=activity,proto3" json:"activity,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *AppCenterObservation) Reset() {
 	*x = AppCenterObservation{}
-	mi := &file_app_runtime_proto_msgTypes[3]
+	mi := &file_app_runtime_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -336,7 +406,7 @@ func (x *AppCenterObservation) String() string {
 func (*AppCenterObservation) ProtoMessage() {}
 
 func (x *AppCenterObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[3]
+	mi := &file_app_runtime_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -349,7 +419,7 @@ func (x *AppCenterObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppCenterObservation.ProtoReflect.Descriptor instead.
 func (*AppCenterObservation) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{3}
+	return file_app_runtime_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *AppCenterObservation) GetSchemaVersion() uint32 {
@@ -394,6 +464,13 @@ func (x *AppCenterObservation) GetState() string {
 	return ""
 }
 
+func (x *AppCenterObservation) GetActivity() *UpgradeActivity {
+	if x != nil {
+		return x.Activity
+	}
+	return nil
+}
+
 type AppCenterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Command       *AppRequest            `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
@@ -404,7 +481,7 @@ type AppCenterRequest struct {
 
 func (x *AppCenterRequest) Reset() {
 	*x = AppCenterRequest{}
-	mi := &file_app_runtime_proto_msgTypes[4]
+	mi := &file_app_runtime_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -416,7 +493,7 @@ func (x *AppCenterRequest) String() string {
 func (*AppCenterRequest) ProtoMessage() {}
 
 func (x *AppCenterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[4]
+	mi := &file_app_runtime_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -429,7 +506,7 @@ func (x *AppCenterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppCenterRequest.ProtoReflect.Descriptor instead.
 func (*AppCenterRequest) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{4}
+	return file_app_runtime_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *AppCenterRequest) GetCommand() *AppRequest {
@@ -460,13 +537,16 @@ type AppCenterGuard struct {
 	// Version 5 only: admin force upgrade bound to the failed INSTALLATION_BUSY
 	// upgrade it overrides. Executors predating version 5 must reject it.
 	ForceBasisOperationId string `protobuf:"bytes,8,opt,name=force_basis_operation_id,json=forceBasisOperationId,proto3" json:"force_basis_operation_id,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Protocol 7 only. The default collects risk and proceeds without waiting.
+	RequireIdle   bool `protobuf:"varint,9,opt,name=require_idle,json=requireIdle,proto3" json:"require_idle,omitempty"`
+	KeepStopped   bool `protobuf:"varint,10,opt,name=keep_stopped,json=keepStopped,proto3" json:"keep_stopped,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AppCenterGuard) Reset() {
 	*x = AppCenterGuard{}
-	mi := &file_app_runtime_proto_msgTypes[5]
+	mi := &file_app_runtime_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -478,7 +558,7 @@ func (x *AppCenterGuard) String() string {
 func (*AppCenterGuard) ProtoMessage() {}
 
 func (x *AppCenterGuard) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[5]
+	mi := &file_app_runtime_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -491,7 +571,7 @@ func (x *AppCenterGuard) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppCenterGuard.ProtoReflect.Descriptor instead.
 func (*AppCenterGuard) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{5}
+	return file_app_runtime_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *AppCenterGuard) GetSchemaVersion() uint32 {
@@ -550,6 +630,20 @@ func (x *AppCenterGuard) GetForceBasisOperationId() string {
 	return ""
 }
 
+func (x *AppCenterGuard) GetRequireIdle() bool {
+	if x != nil {
+		return x.RequireIdle
+	}
+	return false
+}
+
+func (x *AppCenterGuard) GetKeepStopped() bool {
+	if x != nil {
+		return x.KeepStopped
+	}
+	return false
+}
+
 type AppRequest struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
 	OperationId         string                 `protobuf:"bytes,1,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
@@ -573,7 +667,7 @@ type AppRequest struct {
 
 func (x *AppRequest) Reset() {
 	*x = AppRequest{}
-	mi := &file_app_runtime_proto_msgTypes[6]
+	mi := &file_app_runtime_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -585,7 +679,7 @@ func (x *AppRequest) String() string {
 func (*AppRequest) ProtoMessage() {}
 
 func (x *AppRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[6]
+	mi := &file_app_runtime_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -598,7 +692,7 @@ func (x *AppRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppRequest.ProtoReflect.Descriptor instead.
 func (*AppRequest) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{6}
+	return file_app_runtime_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *AppRequest) GetOperationId() string {
@@ -690,7 +784,7 @@ type PreinstalledRelease struct {
 
 func (x *PreinstalledRelease) Reset() {
 	*x = PreinstalledRelease{}
-	mi := &file_app_runtime_proto_msgTypes[7]
+	mi := &file_app_runtime_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -702,7 +796,7 @@ func (x *PreinstalledRelease) String() string {
 func (*PreinstalledRelease) ProtoMessage() {}
 
 func (x *PreinstalledRelease) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[7]
+	mi := &file_app_runtime_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -715,7 +809,7 @@ func (x *PreinstalledRelease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreinstalledRelease.ProtoReflect.Descriptor instead.
 func (*PreinstalledRelease) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{7}
+	return file_app_runtime_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *PreinstalledRelease) GetReleaseRef() string {
@@ -755,13 +849,14 @@ type AppProgress struct {
 	TotalBytes      *int64                 `protobuf:"varint,5,opt,name=total_bytes,json=totalBytes,proto3,oneof" json:"total_bytes,omitempty"`
 	ErrorCode       string                 `protobuf:"bytes,6,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
 	ErrorMessage    string                 `protobuf:"bytes,7,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	Activity        *UpgradeActivity       `protobuf:"bytes,8,opt,name=activity,proto3" json:"activity,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
 
 func (x *AppProgress) Reset() {
 	*x = AppProgress{}
-	mi := &file_app_runtime_proto_msgTypes[8]
+	mi := &file_app_runtime_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -773,7 +868,7 @@ func (x *AppProgress) String() string {
 func (*AppProgress) ProtoMessage() {}
 
 func (x *AppProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_app_runtime_proto_msgTypes[8]
+	mi := &file_app_runtime_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -786,7 +881,7 @@ func (x *AppProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppProgress.ProtoReflect.Descriptor instead.
 func (*AppProgress) Descriptor() ([]byte, []int) {
-	return file_app_runtime_proto_rawDescGZIP(), []int{8}
+	return file_app_runtime_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *AppProgress) GetOperationId() string {
@@ -838,6 +933,13 @@ func (x *AppProgress) GetErrorMessage() string {
 	return ""
 }
 
+func (x *AppProgress) GetActivity() *UpgradeActivity {
+	if x != nil {
+		return x.Activity
+	}
+	return nil
+}
+
 var File_app_runtime_proto protoreflect.FileDescriptor
 
 const file_app_runtime_proto_rawDesc = "" +
@@ -872,17 +974,25 @@ const file_app_runtime_proto_rawDesc = "" +
 	"\x0ftemplate_digest\x18\t \x01(\tR\x0etemplateDigest\x120\n" +
 	"\x14recovery_baseline_id\x18\n" +
 	" \x01(\tR\x12recoveryBaselineId\x128\n" +
-	"\x18recovery_baseline_digest\x18\v \x01(\tR\x16recoveryBaselineDigest\"\xe2\x01\n" +
+	"\x18recovery_baseline_digest\x18\v \x01(\tR\x16recoveryBaselineDigest\"\x9f\x01\n" +
+	"\x0fUpgradeActivity\x12&\n" +
+	"\factive_count\x18\x01 \x01(\x03H\x00R\vactiveCount\x88\x01\x01\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x1d\n" +
+	"\n" +
+	"checked_at\x18\x03 \x01(\tR\tcheckedAt\x12\x1c\n" +
+	"\tadmission\x18\x04 \x01(\tR\tadmissionB\x0f\n" +
+	"\r_active_count\"\xa3\x02\n" +
 	"\x14AppCenterObservation\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12'\n" +
 	"\x0ftemplate_digest\x18\x02 \x01(\tR\x0etemplateDigest\x12\x1c\n" +
 	"\tnamespace\x18\x03 \x01(\tR\tnamespace\x12#\n" +
 	"\rworkload_name\x18\x04 \x01(\tR\fworkloadName\x12!\n" +
 	"\fworkload_uid\x18\x05 \x01(\tR\vworkloadUid\x12\x14\n" +
-	"\x05state\x18\x06 \x01(\tR\x05state\"\x86\x01\n" +
+	"\x05state\x18\x06 \x01(\tR\x05state\x12?\n" +
+	"\bactivity\x18\a \x01(\v2#.station.runtime.v1.UpgradeActivityR\bactivity\"\x86\x01\n" +
 	"\x10AppCenterRequest\x128\n" +
 	"\acommand\x18\x01 \x01(\v2\x1e.station.runtime.v1.AppRequestR\acommand\x128\n" +
-	"\x05guard\x18\x02 \x01(\v2\".station.runtime.v1.AppCenterGuardR\x05guard\"\xf8\x02\n" +
+	"\x05guard\x18\x02 \x01(\v2\".station.runtime.v1.AppCenterGuardR\x05guard\"\xbe\x03\n" +
 	"\x0eAppCenterGuard\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12%\n" +
 	"\x0erelease_digest\x18\x02 \x01(\tR\rreleaseDigest\x12'\n" +
@@ -891,7 +1001,10 @@ const file_app_runtime_proto_rawDesc = "" +
 	"\fworkload_uid\x18\x05 \x01(\tR\vworkloadUid\x120\n" +
 	"\x14recovery_baseline_id\x18\x06 \x01(\tR\x12recoveryBaselineId\x128\n" +
 	"\x18recovery_baseline_digest\x18\a \x01(\tR\x16recoveryBaselineDigest\x127\n" +
-	"\x18force_basis_operation_id\x18\b \x01(\tR\x15forceBasisOperationId\"\xb8\x03\n" +
+	"\x18force_basis_operation_id\x18\b \x01(\tR\x15forceBasisOperationId\x12!\n" +
+	"\frequire_idle\x18\t \x01(\bR\vrequireIdle\x12!\n" +
+	"\fkeep_stopped\x18\n" +
+	" \x01(\bR\vkeepStopped\"\xb8\x03\n" +
 	"\n" +
 	"AppRequest\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x1d\n" +
@@ -914,7 +1027,7 @@ const file_app_runtime_proto_rawDesc = "" +
 	"releaseRef\x12%\n" +
 	"\x0epackage_digest\x18\x02 \x01(\tR\rpackageDigest\x12!\n" +
 	"\fchart_digest\x18\x03 \x01(\tR\vchartDigest\x12'\n" +
-	"\x0ftemplate_digest\x18\x04 \x01(\tR\x0etemplateDigest\"\x83\x02\n" +
+	"\x0ftemplate_digest\x18\x04 \x01(\tR\x0etemplateDigest\"\xc4\x02\n" +
 	"\vAppProgress\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x14\n" +
@@ -924,7 +1037,8 @@ const file_app_runtime_proto_rawDesc = "" +
 	"totalBytes\x88\x01\x01\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x06 \x01(\tR\terrorCode\x12#\n" +
-	"\rerror_message\x18\a \x01(\tR\ferrorMessageB\x0e\n" +
+	"\rerror_message\x18\a \x01(\tR\ferrorMessage\x12?\n" +
+	"\bactivity\x18\b \x01(\v2#.station.runtime.v1.UpgradeActivityR\bactivityB\x0e\n" +
 	"\f_total_bytes2Z\n" +
 	"\n" +
 	"AppRuntime\x12L\n" +
@@ -946,35 +1060,38 @@ func file_app_runtime_proto_rawDescGZIP() []byte {
 	return file_app_runtime_proto_rawDescData
 }
 
-var file_app_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_app_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_app_runtime_proto_goTypes = []any{
 	(*AppSnapshotRequest)(nil),   // 0: station.runtime.v1.AppSnapshotRequest
 	(*AppSnapshotResponse)(nil),  // 1: station.runtime.v1.AppSnapshotResponse
 	(*AppCenterInspection)(nil),  // 2: station.runtime.v1.AppCenterInspection
-	(*AppCenterObservation)(nil), // 3: station.runtime.v1.AppCenterObservation
-	(*AppCenterRequest)(nil),     // 4: station.runtime.v1.AppCenterRequest
-	(*AppCenterGuard)(nil),       // 5: station.runtime.v1.AppCenterGuard
-	(*AppRequest)(nil),           // 6: station.runtime.v1.AppRequest
-	(*PreinstalledRelease)(nil),  // 7: station.runtime.v1.PreinstalledRelease
-	(*AppProgress)(nil),          // 8: station.runtime.v1.AppProgress
+	(*UpgradeActivity)(nil),      // 3: station.runtime.v1.UpgradeActivity
+	(*AppCenterObservation)(nil), // 4: station.runtime.v1.AppCenterObservation
+	(*AppCenterRequest)(nil),     // 5: station.runtime.v1.AppCenterRequest
+	(*AppCenterGuard)(nil),       // 6: station.runtime.v1.AppCenterGuard
+	(*AppRequest)(nil),           // 7: station.runtime.v1.AppRequest
+	(*PreinstalledRelease)(nil),  // 8: station.runtime.v1.PreinstalledRelease
+	(*AppProgress)(nil),          // 9: station.runtime.v1.AppProgress
 }
 var file_app_runtime_proto_depIdxs = []int32{
-	6, // 0: station.runtime.v1.AppCenterRequest.command:type_name -> station.runtime.v1.AppRequest
-	5, // 1: station.runtime.v1.AppCenterRequest.guard:type_name -> station.runtime.v1.AppCenterGuard
-	7, // 2: station.runtime.v1.AppRequest.preinstalled_release:type_name -> station.runtime.v1.PreinstalledRelease
-	6, // 3: station.runtime.v1.AppRuntime.Reconcile:input_type -> station.runtime.v1.AppRequest
-	4, // 4: station.runtime.v1.AppCenterRuntime.ReconcileBound:input_type -> station.runtime.v1.AppCenterRequest
-	2, // 5: station.runtime.v1.AppCenterRuntime.InspectBound:input_type -> station.runtime.v1.AppCenterInspection
-	0, // 6: station.runtime.v1.AppCenterRuntime.SnapshotApp:input_type -> station.runtime.v1.AppSnapshotRequest
-	8, // 7: station.runtime.v1.AppRuntime.Reconcile:output_type -> station.runtime.v1.AppProgress
-	8, // 8: station.runtime.v1.AppCenterRuntime.ReconcileBound:output_type -> station.runtime.v1.AppProgress
-	3, // 9: station.runtime.v1.AppCenterRuntime.InspectBound:output_type -> station.runtime.v1.AppCenterObservation
-	1, // 10: station.runtime.v1.AppCenterRuntime.SnapshotApp:output_type -> station.runtime.v1.AppSnapshotResponse
-	7, // [7:11] is the sub-list for method output_type
-	3, // [3:7] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	3, // 0: station.runtime.v1.AppCenterObservation.activity:type_name -> station.runtime.v1.UpgradeActivity
+	7, // 1: station.runtime.v1.AppCenterRequest.command:type_name -> station.runtime.v1.AppRequest
+	6, // 2: station.runtime.v1.AppCenterRequest.guard:type_name -> station.runtime.v1.AppCenterGuard
+	8, // 3: station.runtime.v1.AppRequest.preinstalled_release:type_name -> station.runtime.v1.PreinstalledRelease
+	3, // 4: station.runtime.v1.AppProgress.activity:type_name -> station.runtime.v1.UpgradeActivity
+	7, // 5: station.runtime.v1.AppRuntime.Reconcile:input_type -> station.runtime.v1.AppRequest
+	5, // 6: station.runtime.v1.AppCenterRuntime.ReconcileBound:input_type -> station.runtime.v1.AppCenterRequest
+	2, // 7: station.runtime.v1.AppCenterRuntime.InspectBound:input_type -> station.runtime.v1.AppCenterInspection
+	0, // 8: station.runtime.v1.AppCenterRuntime.SnapshotApp:input_type -> station.runtime.v1.AppSnapshotRequest
+	9, // 9: station.runtime.v1.AppRuntime.Reconcile:output_type -> station.runtime.v1.AppProgress
+	9, // 10: station.runtime.v1.AppCenterRuntime.ReconcileBound:output_type -> station.runtime.v1.AppProgress
+	4, // 11: station.runtime.v1.AppCenterRuntime.InspectBound:output_type -> station.runtime.v1.AppCenterObservation
+	1, // 12: station.runtime.v1.AppCenterRuntime.SnapshotApp:output_type -> station.runtime.v1.AppSnapshotResponse
+	9, // [9:13] is the sub-list for method output_type
+	5, // [5:9] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_app_runtime_proto_init() }
@@ -982,14 +1099,15 @@ func file_app_runtime_proto_init() {
 	if File_app_runtime_proto != nil {
 		return
 	}
-	file_app_runtime_proto_msgTypes[8].OneofWrappers = []any{}
+	file_app_runtime_proto_msgTypes[3].OneofWrappers = []any{}
+	file_app_runtime_proto_msgTypes[9].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_runtime_proto_rawDesc), len(file_app_runtime_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

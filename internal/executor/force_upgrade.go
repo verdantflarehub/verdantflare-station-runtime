@@ -253,7 +253,7 @@ func (h *HelmLifecycle) FinishForceUpgrade(ctx context.Context, t Target, operat
 	if err != nil || d == nil {
 		return nil
 	}
-	if err := releaseUpgradeHandover(ctx, d, t, operation, h.channelProbe()); errors.Is(err, errForceHandoverRetry) {
+	if err := releaseUpgradeHandover(ctx, d, t, operation, h.channelProbe()); errors.Is(err, errForceHandoverRetry) || (t.update != nil && err != nil) {
 		return err
 	}
 	forceHolds.Delete(operation)

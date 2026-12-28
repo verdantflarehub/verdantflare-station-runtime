@@ -23,7 +23,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		!validName(in.AppId) || !versionPattern.MatchString(in.AppVersion) || len(in.AppVersion) > 64 || !appCenterDigest.MatchString(in.TemplateDigest) {
 		return nil, invalid
 	}
-	if in.SchemaVersion >= 3 && in.SchemaVersion != appCenterForceUpgradeProtocol && in.SchemaVersion != appCenterAbsentDeleteProtocol {
+	if in.SchemaVersion >= 3 && in.SchemaVersion != unifiedUpgrade && in.SchemaVersion != appCenterForceUpgradeProtocol && in.SchemaVersion != appCenterAbsentDeleteProtocol {
 		if !validName(in.RecoveryBaselineId) || !appCenterDigest.MatchString(in.RecoveryBaselineDigest) {
 			return nil, invalid
 		}
@@ -95,6 +95,9 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 		}
 	}
 	t.AppCenter, t.InstallationID = true, in.InstallationId
+	if in.SchemaVersion == unifiedUpgrade {
+		t.update = &upgradePolicy{}
+	}
 	t.AdoptExisting = in.SchemaVersion == 4
 	t.AbsentDelete = in.SchemaVersion == appCenterAbsentDeleteProtocol
 	t.RecoveryBaselineID, t.RecoveryBaselineDigest = in.RecoveryBaselineId, in.RecoveryBaselineDigest
@@ -189,6 +192,16 @@ func (k *Kubernetes) InspectAppCenter(ctx context.Context, t Target, action, sta
 	if action == "install" || action == "upgrade" {
 		if err := k.dependencies(ctx, t); err != nil {
 			return nil, status.Error(codes.FailedPrecondition, "Required workload dependencies are unavailable")
+		}
+	}
+	if t.update != nil {
+		reader, ok := k.Charts.(*HelmLifecycle)
+		if !ok {
+			return nil, status.Error(codes.Unimplemented, "Upgrade checks unavailable")
+		}
+		out.Activity, err = reader.previewActivity(ctx, t, station, org)
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, "Installed release changed")
 		}
 	}
 	return out, nil
