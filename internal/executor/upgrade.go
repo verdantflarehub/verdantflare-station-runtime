@@ -10,6 +10,7 @@ import (
 
 type upgradePolicy struct {
 	idle, stopped bool
+	sameRelease   bool
 	activity      *pb.UpgradeActivity
 }
 

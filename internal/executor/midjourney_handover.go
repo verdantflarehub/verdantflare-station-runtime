@@ -12,22 +12,22 @@ import (
 var errMidjourneyReleaseUnauthorized = fmt.Errorf("%w: Midjourney release returned HTTP 401", errOCIActivityUnavailable)
 
 // Only this already deployed pair lacks a handover endpoint on both sides.
-// The operation binding includes station, organization and installation.
-func midjourneyRecoveryTarget(t Target, station, org, operation string) bool {
+// Reconcile only the original deployed workload after a verified Helm no-op.
+func midjourneyRecoveryTarget(t Target, station, org, workloadUID string) bool {
 	c := t.OCIChart
-	if t.update == nil || t.ForceUpgrade || t.AppID != "midjourney" || t.Version != "0.1.58" || t.Deployment == nil ||
+	if t.update == nil || !t.update.sameRelease || t.ForceUpgrade || t.AppID != "midjourney" || t.Version != "0.1.58" || t.Deployment == nil ||
 		t.Deployment.Namespace != "verdantflare-app" || t.Deployment.Name != "midjourney-channel" ||
 		c == nil || c.ChartName != t.AppID || c.ChartVersion != "0.1.60" || c.AppVersion != t.Version ||
 		c.ManifestDigest != "sha256:258374ef77e35d9e730ea316a99cac75802f302373b51aff2e906c7025993b0f" ||
 		c.PackageDigest != "sha256:f1f1094dbf9c3d2ad907aa55ddb6be91ce972b35071a5fadd5f23c184bbace1c" {
 		return false
 	}
-	key := strings.Join([]string{station, org, t.InstallationID, operation}, "\n")
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(key))) == "9bed4bb8b7adcb3beaad2bc0da6171486d1572c7cc0bc11905c8d94d9044427e"
+	key := strings.Join([]string{station, org, t.InstallationID, workloadUID}, "\n")
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key))) == "91d063e69c3da3c9f6c27f9a8cfb915927da5e4f83b2144ea840de089908a1f7"
 }
 
-func (h *HelmLifecycle) confirmMidjourneyNoHold(ctx context.Context, t Target, station, org, operation string) bool {
-	if !midjourneyRecoveryTarget(t, station, org, operation) {
+func (h *HelmLifecycle) confirmMidjourneyNoHold(ctx context.Context, t Target, station, org, workloadUID string) bool {
+	if !midjourneyRecoveryTarget(t, station, org, workloadUID) {
 		return false
 	}
 	ns := t.Deployment.Namespace

@@ -213,7 +213,7 @@ func (k *Kubernetes) stepOCIChart(ctx context.Context, t Target, action, operati
 			}
 			if err := finisher.FinishForceUpgrade(ctx, t, operation); err != nil {
 				if h, ok := finisher.(*HelmLifecycle); ok && errors.Is(err, errMidjourneyReleaseUnauthorized) &&
-					h.confirmMidjourneyNoHold(ctx, t, station, org, operation) {
+					h.confirmMidjourneyNoHold(ctx, t, station, org, string(live.UID)) {
 					forceHolds.Delete(operation)
 					return Result{"succeeded", "completed", "", ""}, nil
 				}

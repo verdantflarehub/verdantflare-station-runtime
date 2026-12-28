@@ -416,6 +416,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 			return false, err
 		}
 		if sameReleaseTarget(current, t.OCIChart.PackageDigest, vals) && present {
+			if t.update != nil {
+				t.update.sameRelease = true
+			}
 			return false, nil
 		}
 	}
