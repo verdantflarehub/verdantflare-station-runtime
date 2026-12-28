@@ -91,6 +91,9 @@ func channelUpgradeHandover(ctx context.Context, d *channelActivityDeclaration, 
 		return zero, fmt.Errorf("%w: upgrade handover endpoint is unreachable", errForceHandoverRetry)
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusUnauthorized && action == "release" && appID == "midjourney" {
+		return zero, errMidjourneyReleaseUnauthorized
+	}
 	if res.StatusCode == http.StatusNotFound {
 		return zero, errForceHandoverAbsent
 	}
