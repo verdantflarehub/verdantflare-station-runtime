@@ -340,6 +340,9 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 			}
 			wanted = &unstructured.Unstructured{Object: want}
 		}
+		if kind == "ConfigMap" {
+			observedObject = jimengComparison(rel, t, station, org, digest, wanted, observedObject)
+		}
 		matches, err := releaseResourceMatches(wanted, observedObject, rel, kind)
 		if err != nil || !matches {
 			return Target{}, errors.New("fixed OCI installation resources changed")

@@ -394,6 +394,8 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 			if err == nil {
 				present, err = releaseResourcesForUpgrade(cfg, current, target, func(live runtime.Object) bool {
 					return h3Controller(target, "0.1.21") && h3Original(current, t, station, org, t.OCIChart.PackageDigest, h3Observed(live))
+				}, func(expected, live runtime.Object) runtime.Object {
+					return jimengComparison(current, t, station, org, t.OCIChart.PackageDigest, expected, live)
 				})
 			}
 		}
@@ -495,9 +497,9 @@ func releaseResourcesPresent(cfg *action.Configuration, rel *release.Release) (b
 }
 
 func releaseResourcesPresentWithTarget(cfg *action.Configuration, rel *release.Release, target *appsv1.Deployment) (bool, error) {
-	return releaseResourcesForUpgrade(cfg, rel, target, nil)
+	return releaseResourcesForUpgrade(cfg, rel, target, nil, nil)
 }
-func releaseResourcesForUpgrade(cfg *action.Configuration, rel *release.Release, target *appsv1.Deployment, legacy func(runtime.Object) bool) (bool, error) {
+func releaseResourcesForUpgrade(cfg *action.Configuration, rel *release.Release, target *appsv1.Deployment, legacy func(runtime.Object) bool, compareConfig func(runtime.Object, runtime.Object) runtime.Object) (bool, error) {
 	if rel == nil || rel.Name == "" || rel.Namespace == "" {
 		return false, errors.New("Helm release identity is incomplete")
 	}
@@ -538,6 +540,9 @@ func releaseResourcesForUpgrade(cfg *action.Configuration, rel *release.Release,
 			if !exactReplicas {
 				allAtChartReplicas = false
 			}
+		}
+		if kind == "ConfigMap" && compareConfig != nil {
+			observedObject = compareConfig(expected, observedObject)
 		}
 		matches, err := releaseResourceMatches(expected, observedObject, rel, kind)
 		if err != nil {
