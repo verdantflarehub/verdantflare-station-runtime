@@ -51,6 +51,7 @@ type Target struct {
 	update                *upgradePolicy
 
 	inspectionUpgradeDigest string
+	museTransport           bool
 }
 type registryEntry struct {
 	RetainedFalService   *corev1.Service       `json:"retained_fal_service,omitempty"`

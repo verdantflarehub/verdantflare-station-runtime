@@ -229,6 +229,10 @@ func renderChart(t Target, vals map[string]interface{}, operation string) (strin
 }
 
 func checkChartManifest(t Target, manifest string, vals map[string]interface{}) error {
+	if museParticipant(t.AppID) && (t.museTransport != (vals[museTransportFlag] == true) || t.museTransport && vals[museAccountFlag] != true) {
+		return errors.New("Muse transport differs from fixed target")
+	}
+	serviceFound := false
 	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(manifest), 4096)
 	found := false
 	var deployments []*appsv1.Deployment
@@ -256,6 +260,14 @@ func checkChartManifest(t Target, manifest string, vals map[string]interface{}) 
 		}
 		if kind == "ServiceAccount" && raw["apiVersion"] != "v1" {
 			return errors.New("invalid ServiceAccount apiVersion")
+		}
+		if t.museTransport && kind == "Service" {
+			var svc corev1.Service
+			encoded, err := json.Marshal(raw)
+			if err != nil || json.Unmarshal(encoded, &svc) != nil || serviceFound || len(t.Services) != 1 || !serviceCompatible(t, t.Services[0], &svc) || !validMuseService(t.AppID, &svc) || !reflect.DeepEqual(svc.Spec.Selector, t.Services[0].Spec.Selector) {
+				return errors.New("Muse service differs from fixed target")
+			}
+			serviceFound = true
 		}
 		if kind != "Deployment" {
 			continue
@@ -305,6 +317,9 @@ func checkChartManifest(t Target, manifest string, vals map[string]interface{}) 
 	if !found {
 		return errors.New("Chart does not render the bound Deployment")
 	}
+	if t.museTransport && !serviceFound {
+		return errors.New("missing Muse transport service")
+	}
 	return checkPVCRetention(manifest)
 }
 
@@ -347,6 +362,11 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 	if t.RecoveryBaselineID != "" {
 		if actionName != "upgrade" && !(actionName == "install" && t.AdoptExisting) {
 			return false, errors.New("recovery supports only OCI upgrade")
+		}
+		if current != nil {
+			if err := checkMuseAccountUpgrade(t.AppID, current.Config, vals); err != nil {
+				return false, err
+			}
 		}
 		return h.ensureRecovery(ctx, cfg, current, t, operation, station, org)
 	}

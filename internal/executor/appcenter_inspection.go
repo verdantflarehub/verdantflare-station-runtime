@@ -78,7 +78,7 @@ func (s *Service) InspectBound(ctx context.Context, in *pb.AppCenterInspection) 
 	}
 	t, exists := bases[in.AppId+"@"+in.AppVersion]
 	if s.Charts != nil && (!exists || (in.SchemaVersion >= 2 && in.SchemaVersion != appCenterAbsentDeleteProtocol) || !registeredBase || in.TemplateDigest != "sha256:"+hex.EncodeToString(t.Hash[:])) {
-		if ociTarget, ok := s.Charts.resolve(ctx, bases, in.AppId, in.AppVersion, manifest, in.TemplateDigest, in.SchemaVersion == 4); ok {
+		if ociTarget, ok := s.Charts.resolve(ctx, bases, in.AppId, in.AppVersion, manifest, in.TemplateDigest, in.SchemaVersion == 4, museSite{in.StationId, in.OrganizationId, in.InstallationId}); ok {
 			t, exists = ociTarget, true
 		}
 	}

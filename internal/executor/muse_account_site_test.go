@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 func TestMuseAccountSite(t *testing.T) {
 	const env = "STATION_MUSE_ACCOUNT_TARGETS"
+	t.Setenv("STATION_MUSE_TRANSPORT_TARGETS", "")
 	for _, app := range []string{"muse", "image-mcp", "video-mcp", "other"} {
 		t.Run(app, func(t *testing.T) {
 			site := `{"stationId":"s","organizationId":"o","targets":{"` + app + `":{"installationId":"i","packageDigest":"verified"}}}`
@@ -53,6 +55,7 @@ func TestMuseAccountSite(t *testing.T) {
 // Supply the three local Helm archives to exercise the actual Station renderer.
 // No Kubernetes connection or installation credentials are required.
 func TestMuseAccountPackages(t *testing.T) {
+	t.Setenv("STATION_MUSE_TRANSPORT_TARGETS", "")
 	root := os.Getenv("MUSE_TEST_CHART_DIR")
 	if root == "" {
 		t.Skip("requires packaged Muse and media charts")
@@ -98,6 +101,108 @@ func TestMuseAccountPackages(t *testing.T) {
 					t.Fatal("wrong account references")
 				}
 			}
+			testMuseTransportPackage(t, meta, id, site)
 		})
+	}
+}
+
+func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config string) {
+	app, version, digest := meta.ChartName, meta.AppVersion, meta.PackageDigest
+	key := app + "@" + version
+	source := &OCIChartSource{cache: map[string]*OCIChartMeta{key + "@@" + digest: meta}}
+	scope := museSite{id, id, id}
+	resolve := func(base map[string]Target, site museSite) (Target, bool) {
+		return source.resolve(context.Background(), base, app, version, "", digest, false, site)
+	}
+	const env = "STATION_MUSE_TRANSPORT_TARGETS"
+	t.Setenv(env, config)
+	t.Setenv("STATION_MUSE_ACCOUNT_TARGETS", "")
+	if _, ok := resolve(nil, scope); ok {
+		t.Fatal("transport without account")
+	}
+	t.Setenv("STATION_MUSE_ACCOUNT_TARGETS", config)
+	for _, wrong := range []museSite{{"other", id, id}, {id, "other", id}, {id, id, "other"}} {
+		if got, ok := resolve(nil, wrong); !ok || got.museTransport {
+			t.Fatal("site isolation")
+		}
+	}
+	t.Setenv(env, strings.ReplaceAll(config, digest, "sha256:"+strings.Repeat("f", 64)))
+	if got, ok := resolve(nil, scope); !ok || got.museTransport {
+		t.Fatal("wrong package")
+	}
+	t.Setenv(env, config)
+	target, ok := resolve(nil, scope)
+	if !ok || !target.museTransport || len(target.Deployment.Spec.Template.Spec.Containers) != map[string]int{"muse": 2, "image-mcp": 5, "video-mcp": 4}[app] {
+		t.Fatal("transport target", app)
+	}
+	target.InstallationID = id
+	values := chartValues(target, id, id)
+	manifest, err := renderChart(target, values, "install")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkMuseAccountUpgrade(app, values, map[string]any{museAccountFlag: true}) == nil {
+		t.Fatal("lost transport")
+	}
+	bad := cloneTarget(target)
+	bad.Services[0].Name = "other"
+	if checkChartManifest(bad, manifest, values) == nil {
+		t.Fatal("changed service")
+	}
+	bad = cloneTarget(target)
+	for i, p := range bad.Services[0].Spec.Ports {
+		if p.Name == "orders" || p.Name == "muse-tls" {
+			bad.Services[0].Spec.Ports[i].Port = 9999
+		}
+	}
+	if validMuseService(app, bad.Services[0]) {
+		t.Fatal("changed service port")
+	}
+	bad = cloneTarget(target)
+	bad.Deployment.Spec.Template.Spec.Containers[0].Image = "other"
+	if checkChartManifest(bad, manifest, values) == nil {
+		t.Fatal("changed image")
+	}
+	raw, err := encodeAppCenterTarget(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := decodeAppCenterTarget(raw, app, version, target.Hash[:])
+	if err != nil || !stored.museTransport {
+		t.Fatal("lost binding", err)
+	}
+	restored, ok := resolve(map[string]Target{key: stored}, scope)
+	if !ok || !restored.museTransport {
+		t.Fatal("restore")
+	}
+	restored.InstallationID = id
+	if _, err := renderChart(restored, chartValues(restored, id, id), "upgrade"); err != nil {
+		t.Fatal(err)
+	}
+	base, ok := resolve(nil, museSite{})
+	if !ok || base.museTransport {
+		t.Fatal("cache contamination")
+	}
+	if app != "muse" {
+		if _, ok := resolve(map[string]Target{key: base}, scope); ok {
+			t.Fatal("added containers without a version advance")
+		}
+	}
+	old := base.Deployment.Spec.Template.Spec.Containers
+	for i := range old {
+		family, _, valid := stableImageVersion(strings.Split(old[i].Image, "@")[0])
+		if !valid {
+			t.Fatal("invalid image family")
+		}
+		old[i].Image = family + "0.0.1@sha256:" + strings.Repeat("a", 64)
+	}
+	renamed := cloneTarget(base)
+	renamed.Services[0].Name = "other"
+	if _, ok := resolve(map[string]Target{key: renamed}, scope); ok {
+		t.Fatal("accepted a different Service")
+	}
+	upgraded, ok := resolve(map[string]Target{key: base}, scope)
+	if !ok || !sameImages(upgraded.Deployment, target.Deployment) {
+		t.Fatal("upgrade from old image", old[0].Image)
 	}
 }

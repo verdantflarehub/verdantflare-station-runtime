@@ -133,9 +133,12 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		if s.Charts == nil {
 			return nil, status.Error(codes.Unavailable, "Fixed OCI source unavailable; retry original operation")
 		}
-		ociTarget, ok := s.Charts.resolve(ctx, bases, in.AppId, in.AppVersion, guard.ReleaseDigest, guard.TemplateDigest, guard.SchemaVersion == 4)
+		ociTarget, ok := s.Charts.resolve(ctx, bases, in.AppId, in.AppVersion, guard.ReleaseDigest, guard.TemplateDigest, guard.SchemaVersion == 4, museSite{in.StationId, in.OrganizationId, in.InstallationId})
 		if !ok {
 			return nil, status.Error(codes.Unavailable, "Fixed OCI source unavailable; retry original operation")
+		}
+		if len(savedBinding) > 0 && target.museTransport != ociTarget.museTransport {
+			return nil, status.Error(codes.FailedPrecondition, "Accepted Muse transport configuration changed")
 		}
 		target, targetExists = ociTarget, true
 	}

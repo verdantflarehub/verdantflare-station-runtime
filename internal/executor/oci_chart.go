@@ -81,7 +81,7 @@ func containsString(list []string, target string) bool {
 }
 
 func (s *OCIChartSource) Resolve(ctx context.Context, baseTargets map[string]Target, appID, appVersion, releaseDigest, templateDigest string) (Target, bool) {
-	return s.resolve(ctx, baseTargets, appID, appVersion, releaseDigest, templateDigest, false)
+	return s.resolve(ctx, baseTargets, appID, appVersion, releaseDigest, templateDigest, false, museSite{})
 }
 
 // Only package data is reusable. Installation bindings and workloads are
@@ -94,7 +94,7 @@ func cloneChartMeta(meta *OCIChartMeta) *OCIChartMeta {
 	return &out
 }
 
-func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Target, appID, appVersion, releaseDigest, templateDigest string, fresh bool) (Target, bool) {
+func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Target, appID, appVersion, releaseDigest, templateDigest string, fresh bool, site museSite) (Target, bool) {
 	if s == nil || !validName(appID) || !versionPattern.MatchString(appVersion) || !appCenterDigest.MatchString(templateDigest) {
 		return Target{}, false
 	}
@@ -122,6 +122,10 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 			return Target{}, false
 		}
 	}
+	transport, valid := site.transport(appID, meta)
+	if !valid {
+		return Target{}, false
+	}
 	base, hasBase := findBaseTarget(baseTargets, appID, appVersion)
 	hashBytes, err := hex.DecodeString(strings.TrimPrefix(templateDigest, "sha256:"))
 	if err != nil || len(hashBytes) != 32 {
@@ -131,6 +135,7 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 	var out Target
 	if hasBase {
 		out = cloneTarget(base)
+		out.museTransport = transport
 		out.AppID = appID
 		out.Version = appVersion
 		out.DiskBytes = 0
@@ -141,22 +146,31 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 		image, _ := meta.Values["image"].(map[string]any)
 		// An operator conversion may rename the old monolithic target. Resolve its
 		// explicit control-plane Deployment from the verified package as well.
-		candidate, candidateErr := buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
+		candidate, candidateErr := buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, transport)
+		if transport {
+			// Check the same pin and service identity for managed and regular workloads.
+			if candidateErr != nil || len(out.SubordinateDeployments) != 0 || len(candidate.SubordinateDeployments) != 0 ||
+				len(base.Services) != 1 || len(candidate.Services) != 1 || !serviceCompatible(out, base.Services[0], candidate.Services[0]) ||
+				!applyVerifiedImagePin(out.Deployment, candidate.Deployment, image) {
+				return Target{}, false
+			}
+			out.Services = candidate.Services
+		}
 		if candidateErr == nil && candidate.Deployment.Labels[appCenterServiceLabel] == "true" {
 			if base.Hash == candidate.Hash {
 				preserveInstalledReplicaExpectations(&candidate, base)
 			}
 			out = candidate
-		} else if digest, present := image["digest"]; present && digest != "" {
+		} else if digest, present := image["digest"]; present && digest != "" && !transport {
 			if candidateErr != nil || len(out.SubordinateDeployments) != 0 ||
 				!applyVerifiedImagePin(out.Deployment, candidate.Deployment, image) {
 				return Target{}, false
 			}
-		} else if tag := extractChartImageTag(meta.Values); tag != "" {
+		} else if tag := extractChartImageTag(meta.Values); !transport && tag != "" {
 			retagTargetImages(out.Deployment, tag)
 		}
 	} else {
-		out, err = buildTargetFromOCIChart(meta, baseTargets, appID, appVersion, hashBytes)
+		out, err = buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, transport)
 		if err != nil {
 			return Target{}, false
 		}
@@ -176,6 +190,10 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 }
 
 func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte) (Target, error) {
+	return buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, false)
+}
+
+func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte, transport bool) (Target, error) {
 	if meta == nil || len(meta.Package) == 0 || meta.ChartName != appID || meta.AppVersion != appVersion {
 		return Target{}, errors.New("verified Chart metadata mismatch")
 	}
@@ -216,6 +234,10 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 			"templateHash":   hex.EncodeToString(hashBytes),
 			"packageDigest":  meta.PackageDigest,
 		},
+	}
+	if transport {
+		dryVals[museAccountFlag] = true
+		dryVals[museTransportFlag] = true
 	}
 	install := action.NewInstall(new(action.Configuration))
 	install.ClientOnly = true
@@ -336,6 +358,7 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 	}
 
 	out := Target{
+		museTransport:          transport,
 		AppID:                  appID,
 		Version:                appVersion,
 		Deployment:             deploy,
@@ -345,6 +368,12 @@ func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, 
 	}
 	copy(out.Hash[:], hashBytes)
 
+	if transport {
+		image, _ := meta.Values["image"].(map[string]any)
+		if len(subordinates) != 0 || !applyVerifiedImagePin(deploy.DeepCopy(), deploy, image) {
+			return Target{}, errors.New("Muse transport requires a pinned application image")
+		}
+	}
 	// Re-verify through HelmLifecycle's dry-run renderer and post-renderer.
 	probe := cloneTarget(out)
 	probe.InstallationID = probeInstallation
