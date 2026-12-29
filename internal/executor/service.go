@@ -137,7 +137,7 @@ func (s *Service) reconcile(ctx context.Context, in *pb.AppRequest, guard *pb.Ap
 		if !ok {
 			return nil, status.Error(codes.Unavailable, "Fixed OCI source unavailable; retry original operation")
 		}
-		if len(savedBinding) > 0 && target.museTransport != ociTarget.museTransport {
+		if len(savedBinding) > 0 && (target.museTransport != ociTarget.museTransport || target.museCollect != ociTarget.museCollect) {
 			return nil, status.Error(codes.FailedPrecondition, "Accepted Muse transport configuration changed")
 		}
 		target, targetExists = ociTarget, true

@@ -17,6 +17,8 @@ import (
 // entry. The accepted request/guard still supplies installation identity and OCI
 // digests. No package bytes or credential values are added to the wire API.
 type appCenterTargetBinding struct {
+	MuseImageCollection    bool                  `json:"museImageCollection,omitempty"`
+	MuseVideoCollection    bool                  `json:"museVideoCollection,omitempty"`
 	MuseTransport          bool                  `json:"museTransport,omitempty"`
 	UpgradeActivity        json.RawMessage       `json:"upgradeActivity,omitempty"`
 	SchemaVersion          int                   `json:"schemaVersion"`
@@ -56,7 +58,7 @@ func encodeAppCenterTarget(t Target) ([]byte, error) {
 			}
 		}
 	}
-	raw, err := json.Marshal(appCenterTargetBinding{MuseTransport: t.museTransport, SchemaVersion: 1, AppID: t.AppID, AppVersion: t.Version, TemplateDigest: "sha256:" + hex.EncodeToString(t.Hash[:]), Deployment: d, SubordinateDeployments: subs, Services: t.Services, InstallationBindings: t.InstallationBindings})
+	raw, err := json.Marshal(appCenterTargetBinding{MuseImageCollection: t.museCollect.image, MuseVideoCollection: t.museCollect.video, MuseTransport: t.museTransport, SchemaVersion: 1, AppID: t.AppID, AppVersion: t.Version, TemplateDigest: "sha256:" + hex.EncodeToString(t.Hash[:]), Deployment: d, SubordinateDeployments: subs, Services: t.Services, InstallationBindings: t.InstallationBindings})
 	if err != nil || len(raw) > 512<<10 {
 		return nil, errors.New("accepted OCI binding exceeds limit")
 	}
@@ -69,7 +71,7 @@ func decodeAppCenterTarget(raw []byte, app, version string, hash []byte) (Target
 	if len(raw) > 512<<10 || decoder.Decode(&in) != nil || decoder.Decode(new(any)) != io.EOF || in.SchemaVersion != 1 || in.AppID != app || in.AppVersion != version || len(hash) != 32 || in.TemplateDigest != "sha256:"+hex.EncodeToString(hash) || in.Deployment == nil || !validName(in.Deployment.Namespace) || in.Deployment.Namespace == "default" || !validName(in.Deployment.Name) || len(in.SubordinateDeployments) > 32 || len(in.Services) > 32 {
 		return Target{}, errors.New("accepted OCI binding changed")
 	}
-	out := Target{museTransport: in.MuseTransport, AppID: app, Version: version, Deployment: in.Deployment, SubordinateDeployments: in.SubordinateDeployments, Services: in.Services, InstallationBindings: in.InstallationBindings}
+	out := Target{museCollect: museCollection{image: in.MuseImageCollection, video: in.MuseVideoCollection}, museTransport: in.MuseTransport, AppID: app, Version: version, Deployment: in.Deployment, SubordinateDeployments: in.SubordinateDeployments, Services: in.Services, InstallationBindings: in.InstallationBindings}
 	copy(out.Hash[:], hash)
 	seenSub := map[string]bool{out.Deployment.Name: true}
 	for _, sub := range out.SubordinateDeployments {

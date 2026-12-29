@@ -126,6 +126,10 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 	if !valid {
 		return Target{}, false
 	}
+	collect, ok := site.collection(appID, meta, transport)
+	if !ok {
+		return Target{}, false
+	}
 	base, hasBase := findBaseTarget(baseTargets, appID, appVersion)
 	hashBytes, err := hex.DecodeString(strings.TrimPrefix(templateDigest, "sha256:"))
 	if err != nil || len(hashBytes) != 32 {
@@ -136,6 +140,7 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 	if hasBase {
 		out = cloneTarget(base)
 		out.museTransport = transport
+		out.museCollect = collect
 		out.AppID = appID
 		out.Version = appVersion
 		out.DiskBytes = 0
@@ -146,7 +151,7 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 		image, _ := meta.Values["image"].(map[string]any)
 		// An operator conversion may rename the old monolithic target. Resolve its
 		// explicit control-plane Deployment from the verified package as well.
-		candidate, candidateErr := buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, transport)
+		candidate, candidateErr := buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, transport, collect)
 		if transport {
 			// Check the same pin and service identity for managed and regular workloads.
 			if candidateErr != nil || len(out.SubordinateDeployments) != 0 || len(candidate.SubordinateDeployments) != 0 ||
@@ -170,7 +175,7 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 			retagTargetImages(out.Deployment, tag)
 		}
 	} else {
-		out, err = buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, transport)
+		out, err = buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, transport, collect)
 		if err != nil {
 			return Target{}, false
 		}
@@ -190,10 +195,10 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 }
 
 func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte) (Target, error) {
-	return buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, false)
+	return buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, false, museCollection{})
 }
 
-func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte, transport bool) (Target, error) {
+func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte, transport bool, collect museCollection) (Target, error) {
 	if meta == nil || len(meta.Package) == 0 || meta.ChartName != appID || meta.AppVersion != appVersion {
 		return Target{}, errors.New("verified Chart metadata mismatch")
 	}
@@ -238,6 +243,7 @@ func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID,
 	if transport {
 		dryVals[museAccountFlag] = true
 		dryVals[museTransportFlag] = true
+		collect.apply(dryVals)
 	}
 	install := action.NewInstall(new(action.Configuration))
 	install.ClientOnly = true
@@ -359,6 +365,7 @@ func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID,
 
 	out := Target{
 		museTransport:          transport,
+		museCollect:            collect,
 		AppID:                  appID,
 		Version:                appVersion,
 		Deployment:             deploy,

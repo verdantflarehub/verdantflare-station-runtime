@@ -229,6 +229,9 @@ func renderChart(t Target, vals map[string]interface{}, operation string) (strin
 }
 
 func checkChartManifest(t Target, manifest string, vals map[string]interface{}) error {
+	if museParticipant(t.AppID) && (t.museCollect.image != (vals[museImageCollection] == true) || t.museCollect.video != (vals[museVideoCollection] == true)) {
+		return errors.New("Muse collection differs from fixed target")
+	}
 	if museParticipant(t.AppID) && (t.museTransport != (vals[museTransportFlag] == true) || t.museTransport && vals[museAccountFlag] != true) {
 		return errors.New("Muse transport differs from fixed target")
 	}

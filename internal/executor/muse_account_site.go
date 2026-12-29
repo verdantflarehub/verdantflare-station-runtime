@@ -19,6 +19,37 @@ func (s museSite) transport(app string, meta *OCIChartMeta) (bool, bool) {
 	return true, meta.Values[museAccountFlag] == false && meta.Values[museTransportFlag] == false && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_ACCOUNT_TARGETS")
 }
 
+const (
+	museImageCollection = "museImageCollection"
+	museVideoCollection = "museVideoCollection"
+)
+
+type museCollection struct{ image, video bool }
+
+func (s museSite) collection(app string, meta *OCIChartMeta, transport bool) (museCollection, bool) {
+	t := Target{AppID: app, InstallationID: s.installation, OCIChart: meta}
+	var c museCollection
+	if !museParticipant(app) {
+		return c, true
+	}
+	c.image = app != "video-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_IMAGE_COLLECTION_TARGETS")
+	c.video = app != "image-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_VIDEO_COLLECTION_TARGETS")
+	if c.image && (!transport || meta.Values[museImageCollection] != false) ||
+		c.video && (!transport || meta.Values[museVideoCollection] != false) {
+		return museCollection{}, false
+	}
+	return c, true
+}
+
+func (c museCollection) apply(values map[string]any) {
+	if c.image {
+		values[museImageCollection] = true
+	}
+	if c.video {
+		values[museVideoCollection] = true
+	}
+}
+
 const museAccountFlag = "museAccountBinding"
 
 func museParticipant(app string) bool {
@@ -31,6 +62,7 @@ func applyMuseAccountSite(t Target, station, org string, values map[string]any) 
 	if t.museTransport {
 		values[museAccountFlag] = true
 		values[museTransportFlag] = true
+		t.museCollect.apply(values)
 		return
 	}
 	if museParticipant(t.AppID) && t.OCIChart != nil && t.OCIChart.Values[museAccountFlag] == false &&
@@ -40,6 +72,11 @@ func applyMuseAccountSite(t Target, station, org string, values map[string]any) 
 }
 
 func checkMuseAccountUpgrade(app string, previous, next map[string]any) error {
+	for _, key := range []string{museImageCollection, museVideoCollection} {
+		if museParticipant(app) && previous[key] == true && next[key] != true {
+			return errors.New("Muse collection is active: configure the verified target package before upgrading")
+		}
+	}
 	if museParticipant(app) && previous[museTransportFlag] == true && next[museTransportFlag] != true {
 		return errors.New("Muse transport is active: configure the verified target package before upgrading")
 	}

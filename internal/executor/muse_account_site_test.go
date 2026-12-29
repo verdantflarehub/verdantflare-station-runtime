@@ -115,6 +115,10 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		return source.resolve(context.Background(), base, app, version, "", digest, false, site)
 	}
 	const env = "STATION_MUSE_TRANSPORT_TARGETS"
+	const imageEnv = "STATION_MUSE_IMAGE_COLLECTION_TARGETS"
+	const videoEnv = "STATION_MUSE_VIDEO_COLLECTION_TARGETS"
+	t.Setenv(imageEnv, "")
+	t.Setenv(videoEnv, "")
 	t.Setenv(env, config)
 	t.Setenv("STATION_MUSE_ACCOUNT_TARGETS", "")
 	if _, ok := resolve(nil, scope); ok {
@@ -131,6 +135,45 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		t.Fatal("wrong package")
 	}
 	t.Setenv(env, config)
+	for _, choice := range []museCollection{{image: true}, {video: true}, {image: true, video: true}} {
+		t.Setenv(imageEnv, "")
+		t.Setenv(videoEnv, "")
+		if choice.image {
+			t.Setenv(imageEnv, config)
+		}
+		if choice.video {
+			t.Setenv(videoEnv, config)
+		}
+		want := museCollection{image: choice.image && app != "video-mcp", video: choice.video && app != "image-mcp"}
+		if want != (museCollection{}) {
+			t.Setenv(env, "")
+			if _, ok := resolve(nil, scope); ok {
+				t.Fatal("collection without private transport")
+			}
+			t.Setenv(env, config)
+		}
+		selected, ok := resolve(nil, scope)
+		if !ok || selected.museCollect != want {
+			t.Fatal("wrong collection target", app, choice)
+		}
+		selected.InstallationID = id
+		vals := chartValues(selected, id, id)
+		output, err := renderChart(selected, vals, "install")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for domain, enabled := range map[string]bool{"IMAGE": want.image, "VIDEO": want.video} {
+			if strings.Contains(output, "MUSE_"+domain+"_COLLECT_TOKEN") != enabled {
+				t.Fatal("unexpected collection role", domain)
+			}
+		}
+		if strings.Contains(output, "MUSE_PROXY_COLLECT_PORT") != (app != "muse" && want != (museCollection{})) {
+			t.Fatal("wrong proxy selection")
+		}
+		if want != (museCollection{}) && checkMuseAccountUpgrade(app, vals, map[string]any{museAccountFlag: true, museTransportFlag: true}) == nil {
+			t.Fatal("lost collection")
+		}
+	}
 	target, ok := resolve(nil, scope)
 	if !ok || !target.museTransport || len(target.Deployment.Spec.Template.Spec.Containers) != map[string]int{"muse": 2, "image-mcp": 5, "video-mcp": 4}[app] {
 		t.Fatal("transport target", app)
@@ -168,11 +211,11 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		t.Fatal(err)
 	}
 	stored, err := decodeAppCenterTarget(raw, app, version, target.Hash[:])
-	if err != nil || !stored.museTransport {
+	if err != nil || !stored.museTransport || stored.museCollect != target.museCollect {
 		t.Fatal("lost binding", err)
 	}
 	restored, ok := resolve(map[string]Target{key: stored}, scope)
-	if !ok || !restored.museTransport {
+	if !ok || !restored.museTransport || restored.museCollect != stored.museCollect {
 		t.Fatal("restore")
 	}
 	restored.InstallationID = id
