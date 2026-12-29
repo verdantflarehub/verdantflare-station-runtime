@@ -103,6 +103,16 @@ func (s *Service) recoveryBases(ctx context.Context, app, version, installation,
 	return bases, nil
 }
 
+// RefVSR Chart 0.1.2 marked its only Deployment as a subordinate. Admit
+// that exact candidate to the normal ownership, UID and InstalledOCIBase
+// checks. The requested version during upgrade belongs to the destination.
+func legacyRefVSRPrimary(d *appsv1.Deployment) bool {
+	return d.Namespace == "verdantflare-app" && d.Name == "video-refvsr" &&
+		d.Annotations[appKey] == d.Name && d.Labels["app.kubernetes.io/version"] == "0.18.42" &&
+		d.Labels[appCenterServiceLabel] == "false" && d.Annotations[appCenterServiceLabel] == "false" &&
+		d.Annotations[hashKey] == "6ed4563b420b0d7c1f83b79ddbfc24d0b3b38e586dd004f7f26498eeea6c65cf"
+}
+
 // A completed repair remains usable after restart, without adding a legacy
 // registry entry. Only protected requests can discover these installations.
 func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *pb.AppCenterGuard) (map[string]Target, error) {
@@ -169,7 +179,7 @@ func (s *Service) protectedBases(ctx context.Context, in *pb.AppRequest, guard *
 		}
 		for i := range rows.Items {
 			live := &rows.Items[i]
-			if isSubordinateAppCenterDeployment(live) {
+			if isSubordinateAppCenterDeployment(live) && !legacyRefVSRPrimary(live) {
 				continue
 			}
 			a := live.Annotations
