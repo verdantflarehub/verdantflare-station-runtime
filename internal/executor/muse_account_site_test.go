@@ -115,6 +115,8 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		return source.resolve(context.Background(), base, app, version, "", digest, false, site)
 	}
 	const env = "STATION_MUSE_TRANSPORT_TARGETS"
+	const originalEnv = "STATION_MUSE_IMAGE_ORIGINAL_TARGETS"
+	t.Setenv(originalEnv, "")
 	const createImageEnv = "STATION_MUSE_IMAGE_CREATION_TARGETS"
 	const createVideoEnv = "STATION_MUSE_VIDEO_CREATION_TARGETS"
 	t.Setenv(createImageEnv, "")
@@ -178,6 +180,26 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 			t.Fatal("lost collection")
 		}
 	}
+	t.Setenv(originalEnv, config)
+	if _, ok := resolve(nil, scope); ok && app != "video-mcp" {
+		t.Fatal("original without image creation")
+	}
+	t.Setenv(createImageEnv, config)
+	project, ok := resolve(nil, scope)
+	if !ok || project.museDomains.original != (app != "video-mcp") {
+		t.Fatal("original selection", app)
+	}
+	project.InstallationID = id
+	pv := chartValues(project, id, id)
+	rendered, e := renderChart(project, pv, "install")
+	if e != nil || strings.Contains(rendered, "MUSE_IMAGE_ORIGINAL_TOKEN") != (app != "video-mcp") || strings.Contains(rendered, "MUSE_PROXY_ORIGINAL_PORT") != (app == "image-mcp") {
+		t.Fatal("original routing", app, e)
+	}
+	pv[museImageOriginal] = !project.museDomains.original
+	if checkChartManifest(project, rendered, pv) == nil {
+		t.Fatal("original selection drift")
+	}
+	t.Setenv(originalEnv, "")
 	for _, choice := range []museDomains{{createImage: true}, {createVideo: true}, {createImage: true, createVideo: true}} {
 		t.Setenv(createImageEnv, "")
 		t.Setenv(createVideoEnv, "")

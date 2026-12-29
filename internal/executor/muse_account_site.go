@@ -25,12 +25,13 @@ const (
 )
 
 const (
+	museImageOriginal = "museImageOriginal"
 	museImageCreation = "museImageCreation"
 	museVideoCreation = "museVideoCreation"
 )
 
 // Collection survives closing the creation entry point.
-type museDomains struct{ image, video, createImage, createVideo bool }
+type museDomains struct{ image, video, createImage, createVideo, original bool }
 
 func (s museSite) domains(app string, meta *OCIChartMeta, transport bool) (museDomains, bool) {
 	t := Target{AppID: app, InstallationID: s.installation, OCIChart: meta}
@@ -46,7 +47,9 @@ func (s museSite) domains(app string, meta *OCIChartMeta, transport bool) (museD
 	}
 	c.createImage = app != "video-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_IMAGE_CREATION_TARGETS")
 	c.createVideo = app != "image-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_VIDEO_CREATION_TARGETS")
-	if c.createImage && (!c.image || meta.Values[museImageCreation] != false) ||
+	c.original = app != "video-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_IMAGE_ORIGINAL_TARGETS")
+	if c.original && (!c.createImage || meta.Values[museImageOriginal] != false) ||
+		c.createImage && (!c.image || meta.Values[museImageCreation] != false) ||
 		c.createVideo && (!c.video || meta.Values[museVideoCreation] != false) {
 		return museDomains{}, false
 	}
@@ -54,6 +57,9 @@ func (s museSite) domains(app string, meta *OCIChartMeta, transport bool) (museD
 }
 
 func (c museDomains) apply(values map[string]any) {
+	if c.original {
+		values[museImageOriginal] = true
+	}
 	if c.createImage {
 		values[museImageCreation] = true
 	}
