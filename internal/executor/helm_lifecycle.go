@@ -229,7 +229,10 @@ func renderChart(t Target, vals map[string]interface{}, operation string) (strin
 }
 
 func checkChartManifest(t Target, manifest string, vals map[string]interface{}) error {
-	if museParticipant(t.AppID) && (t.museCollect.image != (vals[museImageCollection] == true) || t.museCollect.video != (vals[museVideoCollection] == true)) {
+	if museParticipant(t.AppID) && (t.museDomains.createImage != (vals[museImageCreation] == true) || t.museDomains.createVideo != (vals[museVideoCreation] == true)) {
+		return errors.New("Muse creation differs from fixed target")
+	}
+	if museParticipant(t.AppID) && (t.museDomains.image != (vals[museImageCollection] == true) || t.museDomains.video != (vals[museVideoCollection] == true)) {
 		return errors.New("Muse collection differs from fixed target")
 	}
 	if museParticipant(t.AppID) && (t.museTransport != (vals[museTransportFlag] == true) || t.museTransport && vals[museAccountFlag] != true) {

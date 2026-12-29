@@ -24,11 +24,17 @@ const (
 	museVideoCollection = "museVideoCollection"
 )
 
-type museCollection struct{ image, video bool }
+const (
+	museImageCreation = "museImageCreation"
+	museVideoCreation = "museVideoCreation"
+)
 
-func (s museSite) collection(app string, meta *OCIChartMeta, transport bool) (museCollection, bool) {
+// Collection survives closing the creation entry point.
+type museDomains struct{ image, video, createImage, createVideo bool }
+
+func (s museSite) domains(app string, meta *OCIChartMeta, transport bool) (museDomains, bool) {
 	t := Target{AppID: app, InstallationID: s.installation, OCIChart: meta}
-	var c museCollection
+	var c museDomains
 	if !museParticipant(app) {
 		return c, true
 	}
@@ -36,12 +42,24 @@ func (s museSite) collection(app string, meta *OCIChartMeta, transport bool) (mu
 	c.video = app != "image-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_VIDEO_COLLECTION_TARGETS")
 	if c.image && (!transport || meta.Values[museImageCollection] != false) ||
 		c.video && (!transport || meta.Values[museVideoCollection] != false) {
-		return museCollection{}, false
+		return museDomains{}, false
+	}
+	c.createImage = app != "video-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_IMAGE_CREATION_TARGETS")
+	c.createVideo = app != "image-mcp" && matchesBridgeSite(t, s.station, s.org, "STATION_MUSE_VIDEO_CREATION_TARGETS")
+	if c.createImage && (!c.image || meta.Values[museImageCreation] != false) ||
+		c.createVideo && (!c.video || meta.Values[museVideoCreation] != false) {
+		return museDomains{}, false
 	}
 	return c, true
 }
 
-func (c museCollection) apply(values map[string]any) {
+func (c museDomains) apply(values map[string]any) {
+	if c.createImage {
+		values[museImageCreation] = true
+	}
+	if c.createVideo {
+		values[museVideoCreation] = true
+	}
 	if c.image {
 		values[museImageCollection] = true
 	}
@@ -62,7 +80,7 @@ func applyMuseAccountSite(t Target, station, org string, values map[string]any) 
 	if t.museTransport {
 		values[museAccountFlag] = true
 		values[museTransportFlag] = true
-		t.museCollect.apply(values)
+		t.museDomains.apply(values)
 		return
 	}
 	if museParticipant(t.AppID) && t.OCIChart != nil && t.OCIChart.Values[museAccountFlag] == false &&

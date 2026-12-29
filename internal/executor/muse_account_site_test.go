@@ -115,6 +115,10 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		return source.resolve(context.Background(), base, app, version, "", digest, false, site)
 	}
 	const env = "STATION_MUSE_TRANSPORT_TARGETS"
+	const createImageEnv = "STATION_MUSE_IMAGE_CREATION_TARGETS"
+	const createVideoEnv = "STATION_MUSE_VIDEO_CREATION_TARGETS"
+	t.Setenv(createImageEnv, "")
+	t.Setenv(createVideoEnv, "")
 	const imageEnv = "STATION_MUSE_IMAGE_COLLECTION_TARGETS"
 	const videoEnv = "STATION_MUSE_VIDEO_COLLECTION_TARGETS"
 	t.Setenv(imageEnv, "")
@@ -135,7 +139,7 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		t.Fatal("wrong package")
 	}
 	t.Setenv(env, config)
-	for _, choice := range []museCollection{{image: true}, {video: true}, {image: true, video: true}} {
+	for _, choice := range []museDomains{{image: true}, {video: true}, {image: true, video: true}} {
 		t.Setenv(imageEnv, "")
 		t.Setenv(videoEnv, "")
 		if choice.image {
@@ -144,8 +148,8 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		if choice.video {
 			t.Setenv(videoEnv, config)
 		}
-		want := museCollection{image: choice.image && app != "video-mcp", video: choice.video && app != "image-mcp"}
-		if want != (museCollection{}) {
+		want := museDomains{image: choice.image && app != "video-mcp", video: choice.video && app != "image-mcp"}
+		if want != (museDomains{}) {
 			t.Setenv(env, "")
 			if _, ok := resolve(nil, scope); ok {
 				t.Fatal("collection without private transport")
@@ -153,7 +157,7 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 			t.Setenv(env, config)
 		}
 		selected, ok := resolve(nil, scope)
-		if !ok || selected.museCollect != want {
+		if !ok || selected.museDomains != want {
 			t.Fatal("wrong collection target", app, choice)
 		}
 		selected.InstallationID = id
@@ -167,11 +171,62 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 				t.Fatal("unexpected collection role", domain)
 			}
 		}
-		if strings.Contains(output, "MUSE_PROXY_COLLECT_PORT") != (app != "muse" && want != (museCollection{})) {
+		if strings.Contains(output, "MUSE_PROXY_COLLECT_PORT") != (app != "muse" && want != (museDomains{})) {
 			t.Fatal("wrong proxy selection")
 		}
-		if want != (museCollection{}) && checkMuseAccountUpgrade(app, vals, map[string]any{museAccountFlag: true, museTransportFlag: true}) == nil {
+		if want != (museDomains{}) && checkMuseAccountUpgrade(app, vals, map[string]any{museAccountFlag: true, museTransportFlag: true}) == nil {
 			t.Fatal("lost collection")
+		}
+	}
+	for _, choice := range []museDomains{{createImage: true}, {createVideo: true}, {createImage: true, createVideo: true}} {
+		t.Setenv(createImageEnv, "")
+		t.Setenv(createVideoEnv, "")
+		if choice.createImage {
+			t.Setenv(createImageEnv, config)
+		}
+		if choice.createVideo {
+			t.Setenv(createVideoEnv, config)
+		}
+		wantImage := choice.createImage && app != "video-mcp"
+		wantVideo := choice.createVideo && app != "image-mcp"
+		if wantImage || wantVideo {
+			if wantImage {
+				t.Setenv(imageEnv, "")
+			} else {
+				t.Setenv(videoEnv, "")
+			}
+			if _, ok := resolve(nil, scope); ok {
+				t.Fatal("creation without matching collection")
+			}
+			t.Setenv(imageEnv, config)
+			t.Setenv(videoEnv, config)
+		}
+		selected, ok := resolve(nil, scope)
+		if !ok || selected.museDomains.createImage != wantImage || selected.museDomains.createVideo != wantVideo {
+			t.Fatal("unexpected creation selection")
+		}
+		selected.InstallationID = id
+		vals := chartValues(selected, id, id)
+		output, err := renderChart(selected, vals, "install")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if app == "muse" {
+			mode := "managed-both"
+			if !wantVideo {
+				mode = "managed-image"
+			} else if !wantImage {
+				mode = "managed-video"
+			}
+			if !strings.Contains(output, "MUSE_SUBMISSION") || !strings.Contains(output, mode) {
+				t.Fatal("incorrect gateway mode")
+			}
+		} else if strings.Contains(output, "MUSE_IMAGE_CREATION") != wantImage || strings.Contains(output, "MUSE_VIDEO_CREATION") != wantVideo {
+			t.Fatal("incorrect domain mode")
+		}
+		vals[museImageCreation] = !wantImage
+		if checkChartManifest(selected, output, vals) == nil {
+			t.Fatal("modified creation target accepted")
 		}
 	}
 	target, ok := resolve(nil, scope)
@@ -211,11 +266,11 @@ func testMuseTransportPackage(t *testing.T, meta *OCIChartMeta, id, config strin
 		t.Fatal(err)
 	}
 	stored, err := decodeAppCenterTarget(raw, app, version, target.Hash[:])
-	if err != nil || !stored.museTransport || stored.museCollect != target.museCollect {
+	if err != nil || !stored.museTransport || stored.museDomains != target.museDomains {
 		t.Fatal("lost binding", err)
 	}
 	restored, ok := resolve(map[string]Target{key: stored}, scope)
-	if !ok || !restored.museTransport || restored.museCollect != stored.museCollect {
+	if !ok || !restored.museTransport || restored.museDomains != stored.museDomains {
 		t.Fatal("restore")
 	}
 	restored.InstallationID = id

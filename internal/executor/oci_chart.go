@@ -126,7 +126,7 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 	if !valid {
 		return Target{}, false
 	}
-	collect, ok := site.collection(appID, meta, transport)
+	collect, ok := site.domains(appID, meta, transport)
 	if !ok {
 		return Target{}, false
 	}
@@ -140,7 +140,7 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 	if hasBase {
 		out = cloneTarget(base)
 		out.museTransport = transport
-		out.museCollect = collect
+		out.museDomains = collect
 		out.AppID = appID
 		out.Version = appVersion
 		out.DiskBytes = 0
@@ -195,10 +195,10 @@ func (s *OCIChartSource) resolve(ctx context.Context, baseTargets map[string]Tar
 }
 
 func buildTargetFromOCIChart(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte) (Target, error) {
-	return buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, false, museCollection{})
+	return buildScopedTarget(meta, baseTargets, appID, appVersion, hashBytes, false, museDomains{})
 }
 
-func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte, transport bool, collect museCollection) (Target, error) {
+func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID, appVersion string, hashBytes []byte, transport bool, collect museDomains) (Target, error) {
 	if meta == nil || len(meta.Package) == 0 || meta.ChartName != appID || meta.AppVersion != appVersion {
 		return Target{}, errors.New("verified Chart metadata mismatch")
 	}
@@ -365,7 +365,7 @@ func buildScopedTarget(meta *OCIChartMeta, baseTargets map[string]Target, appID,
 
 	out := Target{
 		museTransport:          transport,
-		museCollect:            collect,
+		museDomains:            collect,
 		AppID:                  appID,
 		Version:                appVersion,
 		Deployment:             deploy,

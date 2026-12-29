@@ -52,7 +52,7 @@ type Target struct {
 
 	inspectionUpgradeDigest string
 	museTransport           bool
-	museCollect             museCollection
+	museDomains             museDomains
 }
 type registryEntry struct {
 	RetainedFalService   *corev1.Service       `json:"retained_fal_service,omitempty"`
