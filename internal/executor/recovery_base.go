@@ -243,6 +243,11 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 	digest := t.inspectionUpgradeDigest
 	t.inspectionUpgradeDigest = ""
 	legacy := h3Original(rel, t, station, org, digest, t.Deployment)
+	blender := blenderOriginal(rel, t, station, org, digest, t.Deployment)
+	if blender {
+		t.Deployment = t.Deployment.DeepCopy()
+		t.Deployment.Spec.Template.Spec.Containers[0].Image = blenderImage + "25"
+	}
 	photo := pcOriginal(cfg, rel, t, station, org, digest, t.Deployment)
 	if photo {
 		t.Deployment = t.Deployment.DeepCopy()
@@ -295,6 +300,15 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 				a, _ := meta.Accessor(info.Object)
 				if a == nil || string(a.GetUID()) != t.ExpectedUID {
 					return Target{}, errors.New("installed workload UID changed")
+				}
+				if blender {
+					if !blenderOriginal(rel, t, station, org, digest, h3Observed(info.Object)) {
+						return Target{}, errBlender
+					}
+					observedObject, err = blenderRecordedCopy(info.Object)
+					if err != nil {
+						return Target{}, err
+					}
 				}
 				if photo {
 					if !pcOriginal(cfg, rel, t, station, org, digest, h3Observed(info.Object)) {

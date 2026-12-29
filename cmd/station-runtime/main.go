@@ -675,6 +675,7 @@ func run() int {
 		}
 		workspaceNamespaces = append(workspaceNamespaces, "verdantflare-app")
 		instanceService := &instances.Service{Pool: pool, Client: driver.Client, StationID: station, Namespaces: workspaceNamespaces, Profiles: profiles, ProfileHistory: profileHistory, CapacityClaims: capacityClaims, Observer: instances.HTTPObserver{Client: instances.InternalHTTPClient()}, WorkingCopyObserver: instances.HTTPObserver{Client: instances.InternalHTTPClient()}, WorkerObserver: instances.HTTPObserver{Client: instances.InternalHTTPClient()}, DrainObserver: instances.HTTPObserver{Client: instances.InternalHTTPClient()}, WorkspaceCleaner: cleaner}
+		driver.BindBlenderFirstExit(instanceService)
 		var adminRootHandler http.Handler = instances.Handler{Service: instanceService, Token: os.Getenv("STATION_INSTANCE_CONTROL_TOKEN")}
 		if modelCacheSvc != nil {
 			adminModelToken := strings.TrimSpace(os.Getenv("STATION_MODEL_CACHE_CONTROL_TOKEN"))

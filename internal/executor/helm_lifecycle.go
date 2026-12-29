@@ -11,8 +11,10 @@ import (
 	"log/slog"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/verdantflarehub/verdantflare-station-runtime/internal/instances"
 	"helm.sh/helm/v3/pkg/action"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
@@ -40,7 +42,8 @@ type ChartLifecycle interface {
 }
 
 type HelmLifecycle struct {
-	Getter genericclioptions.RESTClientGetter
+	blender atomic.Pointer[instances.Service]
+	Getter  genericclioptions.RESTClientGetter
 	// Client mints and revokes per-App GPU scheduler caller Secrets.
 	Client kubernetes.Interface
 	// activityProbe overrides the channel upgrade gate transport in tests.
@@ -405,6 +408,9 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 			target, err = renderedChartDeployment(manifest, t.Deployment.Name, t.Deployment.Namespace)
 			if err == nil {
 				present, err = releaseResourcesForUpgrade(cfg, current, target, func(live runtime.Object) bool {
+					if t.AppID == "blender" {
+						return blenderOriginal(current, t, station, org, t.OCIChart.PackageDigest, h3Observed(live))
+					}
 					if t.AppID == "photocraft" {
 						return pcDeployment(target, pcRepository+"-control-v0.2.13", pcRepository+"-v0.2.13") && pcOriginal(cfg, current, t, station, org, t.OCIChart.PackageDigest, h3Observed(live))
 					}
@@ -463,6 +469,11 @@ func (h *HelmLifecycle) Ensure(ctx context.Context, t Target, actionName, operat
 		upgrade.TakeOwnership = true
 	}
 	run := func() error {
+		if t.AppID == "blender" && t.OCIChart.PackageDigest == blenderTo && current.Version == 12 && releasePackageDigest(current) == blenderFrom && blenderIdentity(station, org, t.InstallationID, t.ExpectedUID) {
+			if err := h.checkBlender(ctx, current, t, station, org); err != nil {
+				return err
+			}
+		}
 		_, err := upgrade.RunWithContext(ctx, t.AppID, chart, vals)
 		return err
 	}
@@ -543,7 +554,9 @@ func releaseResourcesForUpgrade(cfg *action.Configuration, rel *release.Release,
 		if target != nil && kind == "Deployment" && info.Name == target.Name && info.Namespace == target.Namespace {
 			if legacy != nil && legacy(info.Object) {
 				// Compare the complete original manifest against a copy with just the recorded image restored.
-				if rel.Name == "photocraft" {
+				if rel.Name == "blender" {
+					observedObject, err = blenderRecordedCopy(info.Object)
+				} else if rel.Name == "photocraft" {
 					observedObject, err = pcRecordedCopy(info.Object)
 				} else {
 					observedObject, err = h3RecordedCopy(info.Object)
