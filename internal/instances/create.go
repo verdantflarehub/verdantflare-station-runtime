@@ -89,6 +89,7 @@ type PreparationObserver interface {
 }
 
 type Service struct {
+	FirstExit           *FirstExit
 	Pool                *pgxpool.Pool
 	Client              kubernetes.Interface
 	StationID           string

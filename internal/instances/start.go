@@ -60,6 +60,7 @@ type startState struct {
 }
 
 type StartProgress struct {
+	ErrorCode      string               `json:"error_code,omitempty"`
 	SourceRecovery *SourceRecoveryProof `json:"source_recovery,omitempty"`
 	OperationID    string               `json:"operation_id"`
 	InstanceID     string               `json:"instance_id"`
@@ -74,6 +75,14 @@ type StartProgress struct {
 // replay checks the immutable request and storage profile. A timeout retains
 // the original operation and resource names, never triggering a second start.
 func (s *Service) Start(ctx context.Context, in StartRequest) (StartProgress, error) {
+	return s.start(ctx, in, false)
+}
+
+func (s *Service) start(ctx context.Context, in StartRequest, inspect bool) (StartProgress, error) {
+	pinned := s.FirstExit.matches(in)
+	if inspect && !pinned {
+		return StartProgress{}, ErrBinding
+	}
 	out := StartProgress{OperationID: in.OperationID, InstanceID: in.InstanceID}
 	p, ok := s.Profiles[in.ProfileID]
 	if !ok || !in.valid(p) || in.StationID != s.StationID {
@@ -94,10 +103,21 @@ func (s *Service) Start(ctx context.Context, in StartRequest) (StartProgress, er
 		return out, ErrBusy
 	}
 	var requestHash, profileHash, stateRaw []byte
-	err = tx.QueryRow(ctx, `SELECT request_hash,profile_hash,status,phase,state FROM station.runtime_instance_executions WHERE operation_id=$1`, in.OperationID).Scan(&requestHash, &profileHash, &out.Status, &out.Phase, &stateRaw)
+	var storedCode string
+	if pinned {
+		err = tx.QueryRow(ctx, `SELECT request_hash,profile_hash,status,phase,state,COALESCE(error_code,'')
+ FROM station.runtime_instance_executions WHERE operation_id=$1 AND instance_id=$2 AND station_id=$3
+ AND organization_id=$4 AND user_id=$5 AND project_id=$6 AND action='start' FOR UPDATE`,
+			in.OperationID, in.InstanceID, in.StationID, in.OrganizationID, in.UserID, in.ProjectID).Scan(&requestHash, &profileHash, &out.Status, &out.Phase, &stateRaw, &storedCode)
+	} else {
+		err = tx.QueryRow(ctx, `SELECT request_hash,profile_hash,status,phase,state FROM station.runtime_instance_executions WHERE operation_id=$1`, in.OperationID).Scan(&requestHash, &profileHash, &out.Status, &out.Phase, &stateRaw)
+	}
 	newOperation := errors.Is(err, pgx.ErrNoRows)
 	if err != nil && !newOperation {
 		return out, err
+	}
+	if pinned && newOperation {
+		return out, ErrBinding
 	}
 	if !newOperation && !bytes.Equal(requestHash, hash[:]) {
 		return out, ErrConflict
@@ -206,6 +226,13 @@ func (s *Service) Start(ctx context.Context, in StartRequest) (StartProgress, er
 	}
 	out.Proof = state.Proof
 	out.SourceRecovery = state.sourceRecoveryProof(in)
+	if pinned {
+		if out.Status == "failed" && !inspect && out.Phase == "failed" && storedCode == "WORKER_EXITED" && state.TerminalCode == storedCode && state.ExitedUID != "" && state.ExitedUID == state.Worker.PodUID && !state.Worker.PodReady && state.Proof == nil && state.Recovery == nil && state.SavedRecovery == nil && s.FirstExit.Resources == exitResources(binding, state.Worker, requestHash, profileHash) {
+			out.ErrorCode = storedCode
+			return out, tx.Commit(ctx)
+		}
+		return s.firstExit(ctx, tx, in, created, p, binding, state, out, requestHash, profileHash, inspect)
+	}
 	if out.Status != "running" {
 		return out, tx.Commit(ctx)
 	}

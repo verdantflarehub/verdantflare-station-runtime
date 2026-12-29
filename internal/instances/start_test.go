@@ -194,7 +194,13 @@ func TestStartConcurrentAdmissionAndLostPodResponse(t *testing.T) {
 	}
 }
 
-func TestFirstStartExitPreservesPendingOperation(t *testing.T) {
+func TestFirstStartExit(t *testing.T) {
+	for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodSucceeded} {
+		t.Run(string(phase), func(t *testing.T) { checkFirstStartExit(t, phase) })
+	}
+}
+
+func checkFirstStartExit(t *testing.T, terminal corev1.PodPhase) {
 	s, in, client, _ := startFixture(t)
 	ctx := context.Background()
 	var out StartProgress
@@ -214,7 +220,7 @@ func TestFirstStartExitPreservesPendingOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod.Spec.NodeName = s.Profiles[in.ProfileID].NodeName
-	pod.Status.Phase = corev1.PodSucceeded
+	pod.Status.Phase = terminal
 	if _, err = pods.Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +244,36 @@ func TestFirstStartExitPreservesPendingOperation(t *testing.T) {
 	if json.Unmarshal(raw, &stored) != nil || status != "running" || phase != "launching" || stored.Worker.PodUID != out.Worker.PodUID || stored.SavedRecovery != nil || stored.Proof != nil {
 		t.Fatal("exit observation changed pending start")
 	}
+	var req, profile []byte
+	if err = s.Pool.QueryRow(ctx, `SELECT request_hash,profile_hash FROM station.runtime_instance_executions WHERE operation_id=$1`, in.OperationID).Scan(&req, &profile); err != nil {
+		t.Fatal(err)
+	}
+	s.FirstExit = &FirstExit{Request: exitFingerprint(in.StationID, in.OrganizationID, in.InstanceID, in.OperationID), Resources: exitResources(*out.Workspace, *out.Worker, req, profile)}
+	expected := s.FirstExit.Resources
+	s.FirstExit.Resources = "wrong"
+	if err = s.InspectFirstExit(ctx, in); !errors.Is(err, ErrBinding) {
+		t.Fatal("changed resource identity", err)
+	}
+	s.FirstExit.Resources = expected
+	if err = s.InspectFirstExit(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Start(ctx, in); !errors.Is(err, ErrBusy) {
+		t.Fatal("missing Manager", err)
+	}
+	s.FirstExit.ManagerReady = func(context.Context, StartRequest) error { return nil }
+	for range 2 {
+		result, e := s.Start(ctx, in)
+		if e != nil || result.Status != "failed" || result.Phase != "failed" || result.ErrorCode != "WORKER_EXITED" || result.Worker == nil || result.Worker.PodUID != out.Worker.PodUID || result.Worker.PodReady || result.Proof != nil {
+			t.Fatal("terminal receipt", e)
+		}
+	}
+	for _, a := range client.Actions() {
+		if a.GetVerb() != "get" && a.GetVerb() != "list" {
+			t.Fatal("mutated resources", a.GetVerb())
+		}
+	}
+
 }
 
 func TestStartRejectsDifferentSourceAndRetriesSameRequestAfterCapacityReturns(t *testing.T) {
