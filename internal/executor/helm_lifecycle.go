@@ -609,7 +609,9 @@ func alignLifecycleDeploymentReplicas(expected, live runtime.Object) (runtime.Ob
 	wantAnns, _, _ := unstructured.NestedStringMap(want, "metadata", "annotations")
 	isSub := wantLabels[appCenterServiceLabel] == "false" ||
 		(wantLabels[appCenterServiceLabel] != "true" && wantAnns[appCenterServiceLabel] == "false")
-	allowed := haveReplicas == 0 || (isSub && wantReplicas == 0 && haveReplicas == 1)
+	// A stopped RefVSR upgrade recorded zero even for the resident control service.
+	restoredControl := refVSRResident(&unstructured.Unstructured{Object: want}, "video-refvsr", "true")
+	allowed := haveReplicas == 0 || ((isSub || restoredControl) && wantReplicas == 0 && haveReplicas == 1)
 	if !allowed {
 		return nil, false, errors.New("installed replicas differ from lifecycle states")
 	}

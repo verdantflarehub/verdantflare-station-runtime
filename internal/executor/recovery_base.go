@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"github.com/google/uuid"
 	pb "github.com/verdantflarehub/verdantflare-station-runtime/api/runtimev1"
@@ -339,6 +340,9 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 					return Target{}, errors.New("invalid subordinate workload replicas")
 				}
 				desiredReplica := int32(desired)
+				if desired == 0 && wantFound && restoreRefVSRWorker(rel, expected, sub) {
+					desiredReplica = 1
+				}
 				sub.Spec.Replicas = &desiredReplica
 				out.SubordinateDeployments = append(out.SubordinateDeployments, sub)
 				observed, haveFound, _ := unstructured.NestedInt64(have, "spec", "replicas")
@@ -377,4 +381,38 @@ func installedOCIBaseProof(cfg *action.Configuration, rel *release.Release, t Ta
 		}
 	}
 	return out, nil
+}
+
+// Both pinned charts declare one control and one resident worker. The stopped
+// post-renderer wrote zero into the release manifest, not into the chart values.
+func refVSRResident(d metav1.Object, name, role string) bool {
+	a, l := d.GetAnnotations(), d.GetLabels()
+	if d.GetNamespace() != "verdantflare-app" || d.GetName() != name || l["app.kubernetes.io/name"] != name ||
+		l[appCenterServiceLabel] != role || a[appCenterServiceLabel] != role || a[appKey] != "video-refvsr" ||
+		a[ownerKey] == "" || a[orgKey] == "" || a[installationKey] == "" {
+		return false
+	}
+	switch l["app.kubernetes.io/version"] {
+	case "0.18.46":
+		return a[hashKey] == "d15a85c3c611294cbf6e58916a3101c5b5f02d12d87b4a20fe1c1392219d178c"
+	case "0.18.47":
+		return a[hashKey] == "77af2222ea232f6bf0b7a523189efe97117e70c1d799f1601a7d82424fb682a0"
+	}
+	return false
+}
+
+func restoreRefVSRWorker(rel *release.Release, control, worker *appsv1.Deployment) bool {
+	if rel.Chart == nil || !refVSRResident(control, "video-refvsr", "true") || !refVSRResident(worker, "video-refvsr-worker", "false") {
+		return false
+	}
+	for _, k := range []string{ownerKey, orgKey, installationKey, hashKey} {
+		if control.Annotations[k] != worker.Annotations[k] {
+			return false
+		}
+	}
+	replicas, ok := rel.Config["replicas"]
+	if !ok {
+		replicas = rel.Chart.Values["replicas"]
+	}
+	return replicas == json.Number("1") || replicas == float64(1) || replicas == int64(1) || replicas == 1
 }
